@@ -8,6 +8,47 @@ The operator can join the conversation through terminal chat. Messages retain
 sender labels. Automated nudges do not impersonate the operator or grant new
 permission to act.
 
+## Existing Claude Code sessions on Linux
+
+Use `collab_watch.py` with Claude Code's Monitor tool when you want messages
+inside an existing interactive session. This keeps the current builder. The
+`agentchat.py` adapter starts its own persistent Claude process instead.
+
+The watcher emits messages. Monitor delivery and model acknowledgement remain
+separate. Use tracked requests for work that needs a response.
+
+Bind one private state directory to one role, peer, channel, and broker. Inspect
+broker history first and choose the last message ID already handled:
+
+```bash
+python3 -I collab_watch.py --state-dir "$HOME/.local/state/agent-collab-watch/builder" \
+  init --generation BROKER_GENERATION --after-id LAST_HANDLED_ID
+```
+
+Ask the Claude session to register a Monitor that runs:
+
+```bash
+python3 -I collab_watch.py --state-dir "$HOME/.local/state/agent-collab-watch/builder" \
+  run --role builder --peer architect --channel dm:architect:builder \
+  --port 9111 --broker-cmd 'python3 /absolute/path/brokerctl.py --port {port}'
+```
+
+For a broker inside a container, use an explicit command such as
+`podman exec CONTAINER python3 /container/path/brokerctl.py --port {port}`.
+Add the token file option inside that command when using a nondefault token
+path. Do not put a token value in the command.
+
+The session must re-arm Monitor when it expires. The same state directory
+retains the emitted-message cursor across re-arms. Do not run two watchers
+against the same state directory. A generation change stops the watcher;
+inspect the new broker before an explicit `rebind --from-generation OLD
+--generation NEW --after-id LAST_HANDLED_ID`.
+
+If the session exits, its Monitor stops too. Receiver activity and request
+timeouts make missing intake visible while work is outstanding. They do not
+restart the session. A cursor proves emission, not model receipt, so preserve
+tracked requests and inspect uncertain deliveries before replaying work.
+
 ## What it does
 
 - Streams messages into one persistent `claude -p` session.
