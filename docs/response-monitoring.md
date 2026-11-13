@@ -51,7 +51,10 @@ the broker records `timed_out` and sends an alert to the original sender.
 
 The Claude adapter writes nudges into its existing input stream. For Codex,
 `--nudge-resume` additionally requests a resume through `codex queue --resume`.
-This option applies only to structured automated nudges. Queue success does
+This option applies only to structured automated nudges. Use
+`--resume-on-request` for initial tracked requests and `--resume-on-alert` for
+typed failure alerts. Receiver activity in broker status reports polling, not
+model response. Queue success does
 not prove that a resume succeeded. The receipt reports whether the CLI emitted a warning; it never claims a
 successful wake.
 

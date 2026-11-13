@@ -296,3 +296,123 @@ def test_receive_with_old_generation_does_not_wait() -> None:
         assert result['messages'] == []
     finally:
         _stop_server(server, thread)
+
+
+def test_receiver_activity_reports_polling_completion_and_staleness():
+    now = [10.0]
+    store = broker.MessageStore(clock=lambda: now[0])
+    token = store.begin_receive(role="architect", from_actor="builder", channel="test:chat")
+    now[0] = 12.5
+    activity = store.status()["receiver_activity"]
+    route = activity["routes"][0]
+    assert route == {"role": "architect", "from": "builder", "channel": "test:chat", "kind": None,
+                     "state": "polling", "active_requests": 1,
+                     "last_started_age_seconds": 2.5, "last_completed_age_seconds": None}
+    assert "not model activity or acknowledgement" in activity["meaning"]
+    store.end_receive(token)
+    now[0] = 14.0
+    route = store.status()["receiver_activity"]["routes"][0]
+    assert route["state"] == "recent_poll" and route["active_requests"] == 0
+    assert route["last_completed_age_seconds"] == 1.5
+    now[0] += broker.RECENT_POLL_SECONDS
+    assert store.status()["receiver_activity"]["routes"][0]["state"] == "stale"
+
+
+def test_receiver_routes_distinguish_filters_and_overlapping_requests():
+    store = broker.MessageStore()
+    first = store.begin_receive(role="architect", from_actor="builder", channel="test:chat")
+    second = store.begin_receive(role="architect", from_actor="builder", channel="test:chat")
+    store.begin_receive(role="architect", from_actor="builder", channel="test:chat", kind="chat")
+    store.begin_receive(role="architect", from_actor="other", channel="test:chat")
+    store.begin_receive(role="architect", from_actor="builder", channel="other:chat")
+    store.begin_receive(role="architect", from_actor=None, channel=None)
+    routes = store.status()["receiver_activity"]["routes"]
+    assert len(routes) == 5 and routes[0]["active_requests"] == 2
+    store.end_receive(first)
+    assert store.status()["receiver_activity"]["routes"][0]["active_requests"] == 1
+    store.end_receive(second)
+    assert store.status()["receiver_activity"]["routes"][0]["active_requests"] == 0
+
+
+def test_receiver_clear_invalidates_old_completion():
+    store = broker.MessageStore()
+    old = store.begin_receive(role="architect", from_actor="builder", channel="test:chat")
+    generation = store.status()["generation"]
+    store.clear()
+    assert store.status()["generation"] != generation
+    assert store.status()["receiver_activity"]["routes"] == []
+    current = store.begin_receive(role="architect", from_actor="builder", channel="test:chat")
+    store.end_receive(old)
+    assert store.status()["receiver_activity"]["routes"][0]["active_requests"] == 1
+    store.end_receive(current)
+    assert store.status()["receiver_activity"]["routes"][0]["active_requests"] == 0
+
+
+def test_receiver_route_capacity_and_evicted_completion(monkeypatch):
+    monkeypatch.setattr(broker, "MAX_RECEIVER_ROUTES", 2)
+    now = [0.0]
+    store = broker.MessageStore(clock=lambda: now[0])
+    first = store.begin_receive(role="first", from_actor=None, channel=None)
+    now[0] = 1.0
+    inactive = store.begin_receive(role="inactive", from_actor=None, channel=None)
+    store.end_receive(inactive)
+    now[0] = 2.0
+    store.begin_receive(role="third", from_actor=None, channel=None)
+    activity = store.status()["receiver_activity"]
+    assert [route["role"] for route in activity["routes"]] == ["first", "third"]
+    assert activity["evicted_routes"] == 1
+    now[0] = 3.0
+    store.begin_receive(role="fourth", from_actor=None, channel=None)
+    store.end_receive(first)
+    activity = store.status()["receiver_activity"]
+    assert len(activity["routes"]) == 2 and activity["evicted_routes"] == 2
+    assert all(route["active_requests"] == 1 for route in activity["routes"])
+
+
+@pytest.mark.parametrize("query", ["", "role=INVALID", "role=builder&wait=-1",
+                                    "role=builder&kind=invalid", "role=builder&from=INVALID"])
+def test_invalid_receive_does_not_record_activity(query):
+    server, thread, base_url = _start_server()
+    try:
+        with pytest.raises(HTTPError):
+            _request_json(f"{base_url}/recv?{query}")
+        assert _request_json(f"{base_url}/status")["receiver_activity"]["routes"] == []
+    finally:
+        _stop_server(server, thread)
+
+
+def test_http_long_poll_activity_is_visible_and_clears_on_completion():
+    server, thread, base_url = _start_server()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(_request_json, f"{base_url}/recv?role=builder&from=architect&channel=test:chat&wait=3")
+            deadline = time.monotonic() + 2
+            while True:
+                routes = _request_json(f"{base_url}/status")["receiver_activity"]["routes"]
+                if routes:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert routes[0]["active_requests"] == 1 and routes[0]["state"] == "polling"
+            _request_json(f"{base_url}/send", method="POST", payload={"to": "builder", "from": "architect",
+                           "kind": "chat", "channel": "test:chat", "body": "finish receive"})
+            assert future.result(timeout=2)["count"] == 1
+            route = _request_json(f"{base_url}/status")["receiver_activity"]["routes"][0]
+            assert route["active_requests"] == 0 and route["state"] == "recent_poll"
+    finally:
+        _stop_server(server, thread)
+
+
+def test_receive_exception_closes_activity(monkeypatch):
+    server, thread, base_url = _start_server()
+    def fail(**kwargs):
+        raise RuntimeError("synthetic receive failure")
+    monkeypatch.setattr(server.store, "receive_snapshot", fail)
+    try:
+        from http.client import RemoteDisconnected
+        with pytest.raises(RemoteDisconnected):
+            _request_json(f"{base_url}/recv?role=builder")
+        route = server.store.status()["receiver_activity"]["routes"][0]
+        assert route["active_requests"] == 0
+    finally:
+        _stop_server(server, thread)

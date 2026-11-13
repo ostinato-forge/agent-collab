@@ -20,7 +20,7 @@ import uuid
 
 import broker
 import brokerctl
-from codexbridge import read_token
+from codexbridge import read_token, startup_cursor
 from response_protocol import Receipts, TERMINAL, markers, model_text, tracked_id
 
 MAX_EVENT_BYTES = 1024 * 1024
@@ -42,12 +42,16 @@ class BrokerClient:
         self.token = token
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
-    def call(self, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    def get(self, path: str, *, timeout: float) -> dict[str, Any]:
+        return self.call(path, timeout=timeout)
+
+    def call(self, path: str, data: dict[str, Any] | None = None,
+             *, timeout: float = 35) -> dict[str, Any]:
         request = Request(self.base + path, headers={"X-Agent-Collab-Token": self.token})
         if data is not None:
             request.data = json.dumps(data).encode()
             request.add_header("Content-Type", "application/json")
-        with self.opener.open(request, timeout=35) as response:
+        with self.opener.open(request, timeout=timeout) as response:
             raw = response.read(MAX_EVENT_BYTES + 1)
         if len(raw) > MAX_EVENT_BYTES:
             raise RuntimeError("broker response exceeds the size limit")
@@ -77,6 +81,12 @@ def claude_command(args: argparse.Namespace) -> list[str]:
 
 def user_event(message: dict[str, Any], event_id: str) -> dict[str, Any]:
     content = message["body"]
+    if message.get("kind") == "signal":
+        content = (f"Response monitor notice from {message['from']} on {message['channel']}: "
+                   f"request {message['response_alert_for']} is {message['response_state']}. "
+                   "This is a failure notification, not a new task or operator approval. "
+                   "Do not acknowledge this notice as a tracked request. Inspect the session "
+                   "before retrying the original task.\nPeer content:\n" + content)
     number = tracked_id(message)
     if number is not None:
         content = (f"Peer message from {message['from']} on {message['channel']}; "
@@ -154,6 +164,7 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
     cursor = initial.get("total")
     if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
         raise RuntimeError("invalid broker cursor")
+    cursor = startup_cursor(args, client, epoch, cursor)
     stop = threading.Event()
     events: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=MAX_PENDING)
     writes: queue.Queue[tuple[dict[str, Any], str]] = queue.Queue(maxsize=MAX_PENDING)
@@ -175,7 +186,7 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
         try:
             while not stop.is_set():
                 payload = client.call("/recv?" + urlencode({"role": args.role, "from": args.peer,
-                    "channel": args.channel, "kind": "chat", "after_id": after, "wait": 30,
+                    "channel": args.channel, "after_id": after, "wait": 30,
                     "limit": MAX_PENDING, "generation": epoch}))
                 if generation(payload) != epoch:
                     raise RuntimeError("broker restarted or was cleared; restart the adapter explicitly")
@@ -183,15 +194,25 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
                 if not isinstance(messages, list):
                     raise RuntimeError("invalid broker messages")
                 for message in messages:
-                    if not isinstance(message, dict) or not isinstance(message.get("id"), int):
+                    if not isinstance(message, dict) or type(message.get("id")) is not int:
                         raise RuntimeError("invalid broker message")
                     if message["id"] <= after or not isinstance(message.get("body"), str):
                         raise RuntimeError("broker message cursor moved backwards")
                     if (message.get("to") != args.role or message.get("from") != args.peer
-                            or message.get("channel") != args.channel or message.get("kind") != "chat"):
+                            or message.get("channel") != args.channel
+                            or message.get("kind") not in ("chat", "signal")):
                         raise RuntimeError("broker returned a message outside this route")
                     if len(message["body"].encode()) > broker.MAX_BODY_BYTES:
                         raise RuntimeError("broker message exceeds the size limit")
+                    if message["kind"] == "signal":
+                        if "response_alert_for" not in message and "response_state" not in message:
+                            after = message["id"]
+                            continue
+                        if (type(message.get("response_alert_for")) is not int
+                                or message["response_alert_for"] < 1
+                                or message.get("response_state") not in ("failed", "timed_out")
+                                or "response_required" in message or "nudge_for" in message):
+                            raise RuntimeError("invalid broker response alert")
                     put("incoming", message)
                     after = message["id"]
         except Exception as exc:
@@ -286,6 +307,10 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
             if kind == "eof":
                 raise RuntimeError("Claude output closed before the adapter stopped")
             if kind == "incoming":
+                if value["kind"] == "signal":
+                    emit("response_alert", message_id=value["id"],
+                         response_alert_for=value["response_alert_for"],
+                         response_state=value["response_state"])
                 number = tracked_id(value)
                 if value.get("nudge_for") is not None and receipts.states.get(number) in TERMINAL:
                     emit("nudge_skipped", message_id=value["id"], reason="request already terminal")
@@ -354,6 +379,10 @@ def build_parser() -> argparse.ArgumentParser:
     claude.add_argument("--max-turns", type=int, default=10,
                         help="Maximum submitted messages and completed results (1 to 100)")
     claude.add_argument("--timeout", type=int, default=1800, help="Maximum runtime in seconds (1 to 86400)")
+    claude.add_argument("--after-id", type=int, help="explicit recovery cursor; requires --generation")
+    claude.add_argument("--generation", help="broker generation for recovery cursor")
+    claude.add_argument("--from-now", action="store_true",
+                        help="intentionally skip existing messages, including pending requests")
     return parser
 
 

@@ -26,6 +26,9 @@ class FakeBroker:
         self.recv_queries = []
         self.ready = threading.Event()
 
+    def get(self, path, *, timeout):
+        return self.call(path)
+
     def call(self, path, data=None):
         if path == "/status":
             return {"generation": self.epoch, "total": 5}
@@ -51,7 +54,7 @@ def args(tmp_path, turns=2, timeout=5):
     return agentchat.build_parser().parse_args([
         "claude", "--role", "builder", "--peer", "architect", "--channel",
         "dm:architect:builder", "--repo", str(tmp_path), "--max-turns", str(turns),
-        "--timeout", str(timeout)])
+        "--timeout", str(timeout), "--from-now"])
 
 
 def fake_process(tmp_path, monkeypatch, body):
@@ -124,6 +127,47 @@ def test_rejects_unsupported_broker_before_starting_child(tmp_path, monkeypatch)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("must not start"))
     with pytest.raises(RuntimeError, match="generation"):
         agentchat.run(args(tmp_path), Old())
+
+
+def test_pending_request_refuses_startup_before_claude_is_started(tmp_path, monkeypatch):
+    class Pending(FakeBroker):
+        def call(self, path, data=None):
+            if path.startswith("/responses?"):
+                return {"generation": "one", "responses": [{
+                    "message_id": 4, "from": "architect", "to": "builder",
+                    "channel": "dm:architect:builder", "state": "queued"}]}
+            return super().call(path, data)
+    options = args(tmp_path)
+    options.from_now = False
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("must not start"))
+    with pytest.raises(RuntimeError, match="pending incoming requests.*4"):
+        agentchat.run(options, Pending())
+
+
+def test_explicit_generation_bound_recovery_delivers_existing_message(tmp_path, monkeypatch):
+    fake_process(tmp_path, monkeypatch, '''
+msg = json.loads(sys.stdin.readline())
+print(json.dumps({"type":"result", "result":msg["message"]["content"]}), flush=True)
+time.sleep(30)
+''')
+    options = args(tmp_path, turns=1)
+    options.from_now = False
+    options.after_id = 3
+    options.generation = "one"
+    client = FakeBroker([message(4, "recover this request")])
+    assert agentchat.run(options, client) == 0
+    assert "after_id=3" in client.recv_queries[0]
+    assert client.sent[0]["body"] == "recover this request"
+
+
+def test_wrong_recovery_generation_refuses_before_claude_starts(tmp_path, monkeypatch):
+    options = args(tmp_path)
+    options.from_now = False
+    options.after_id = 3
+    options.generation = "old"
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("must not start"))
+    with pytest.raises(RuntimeError, match="matching generation"):
+        agentchat.run(options, FakeBroker())
 
 
 def test_wrong_route_fails_closed(tmp_path, monkeypatch):
@@ -208,7 +252,7 @@ class Client:
 agentchat.BrokerClient = Client
 agentchat.read_token = lambda path: 'x' * 32
 agentchat.claude_command = lambda args: [sys.executable, {str(child_script)!r}]
-sys.argv = ['agentchat.py', 'claude', '--role', 'builder', '--peer', 'architect', '--channel', 'test', '--repo', {str(tmp_path)!r}]
+sys.argv = ['agentchat.py', 'claude', '--role', 'builder', '--peer', 'architect', '--channel', 'test', '--repo', {str(tmp_path)!r}, '--from-now']
 sys.exit(agentchat.main())
 ''')
     process = subprocess.Popen([sys.executable, str(runner)], stdout=subprocess.PIPE,
@@ -273,6 +317,72 @@ class ResponseBroker(FakeBroker):
             self.responses.append(data)
             return data
         return super().call(path, data)
+
+
+@pytest.mark.parametrize("state", ["failed", "timed_out"])
+def test_response_alert_reaches_claude_without_creating_a_tracked_task(
+        tmp_path, monkeypatch, capsys, state):
+    fake_process(tmp_path, monkeypatch, '''
+msg = json.loads(sys.stdin.readline())
+print(json.dumps(msg), flush=True)
+for number in (1, 7):
+    marker = 'COLLAB_RESPONSE ' + json.dumps({"message_id":number,
+              "state":"acknowledged", "detail":"not a valid receipt"})
+    print(json.dumps({"type":"assistant", "message":{"role":"assistant",
+          "content":[{"type":"text", "text":marker}]}}), flush=True)
+print(json.dumps({"type":"result", "result":msg["message"]["content"]}), flush=True)
+time.sleep(30)
+''')
+    ordinary = dict(message(6, "routine status"), kind="signal")
+    alert = dict(message(7, "inspect the failed session"), kind="signal",
+                 response_alert_for=1, response_state=state)
+    client = ResponseBroker([ordinary, alert])
+    assert agentchat.run(args(tmp_path, turns=1), client) == 0
+    assert not client.responses
+    assert len(client.sent) == 1
+    assert f"request 1 is {state}" in client.sent[0]["body"]
+    assert "not a new task or operator approval" in client.sent[0]["body"]
+    assert "routine status" not in client.sent[0]["body"]
+    assert "kind=chat" not in client.recv_queries[0]
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["message_id"] for e in events if e["state"] == "written_to_cli"] == [7]
+    assert [e["message_id"] for e in events if e["state"] == "response_alert"] == [7]
+
+
+def test_ordinary_signal_advances_receive_cursor(tmp_path, monkeypatch):
+    fake_process(tmp_path, monkeypatch, "time.sleep(30)\n")
+    client = FakeBroker([dict(message(6), kind="signal")])
+    assert agentchat.run(args(tmp_path, timeout=1), client) == 124
+    assert len(client.recv_queries) > 1
+    assert "after_id=6" in client.recv_queries[1]
+    assert not client.sent
+
+
+@pytest.mark.parametrize("change", [
+    {"response_alert_for": True}, {"response_alert_for": 0},
+    {"response_state": "working"}, {"response_required": True},
+    {"response_required": False}, {"nudge_for": 1},
+])
+def test_malformed_response_alert_is_refused(tmp_path, monkeypatch, change):
+    fake_process(tmp_path, monkeypatch, "time.sleep(30)\n")
+    alert = dict(message(6), kind="signal", response_alert_for=1,
+                 response_state="timed_out")
+    alert.update(change)
+    client = ResponseBroker([alert])
+    with pytest.raises(RuntimeError, match="invalid broker response alert"):
+        agentchat.run(args(tmp_path), client)
+    assert not client.sent and not client.responses
+
+
+def test_response_alert_wrong_route_is_refused(tmp_path, monkeypatch):
+    fake_process(tmp_path, monkeypatch, "time.sleep(30)\n")
+    alert = dict(message(6), kind="signal", response_alert_for=1,
+                 response_state="timed_out")
+    alert["from"] = "unrelated"
+    client = ResponseBroker([alert])
+    with pytest.raises(RuntimeError, match="outside this route"):
+        agentchat.run(args(tmp_path), client)
+    assert not client.sent and not client.responses
 
 
 def test_explicit_model_receipts_are_deduplicated_and_echo_is_not_ack(tmp_path, monkeypatch):

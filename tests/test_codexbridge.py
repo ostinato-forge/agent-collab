@@ -20,7 +20,7 @@ SPEC.loader.exec_module(bridge)
 
 def args(tmp_path, **changes):
     values = dict(thread="test thread", repo=tmp_path, role="architect", peer="builder",
-                  channel="test:chat", max_runtime=60, max_messages=1, queue_timeout=5)
+                  channel="test:chat", from_now=True, max_runtime=60, max_messages=1, queue_timeout=5)
     values.update(changes)
     return argparse.Namespace(**values)
 
@@ -302,3 +302,77 @@ def test_successful_tracked_queue_does_not_claim_acknowledgement(tmp_path):
                       report=lambda event: None)
     assert '--state acknowledged' in delivered[0][2]['_response_command']
     assert not hasattr(client, 'post')
+
+
+def test_pending_startup_requires_explicit_recovery(tmp_path):
+    client = FakeClient([{'generation': 'g', 'responses': [
+        {'message_id': 2, 'to': 'architect', 'from': 'builder',
+         'channel': 'test:chat', 'state': 'queued'}]}])
+    with pytest.raises(bridge.BridgeError, match='pending incoming requests'):
+        bridge.startup_cursor(args(tmp_path, from_now=False), client, 'g', 3)
+
+
+@pytest.mark.parametrize('generation,cursor', [('old', 1), ('g', 4), ('g', -1)])
+def test_invalid_recovery_refuses_before_enqueue(tmp_path, generation, cursor):
+    with pytest.raises(bridge.BridgeError, match='recovery requires'):
+        bridge.startup_cursor(args(tmp_path, from_now=False, after_id=cursor,
+                                  generation=generation), FakeClient([]), 'g', 3)
+
+
+def test_explicit_recovery_delivers_original_request(tmp_path):
+    client = FakeClient([{'generation': 'g', 'total': 4},
+                         {'generation': 'g', 'total': 4, 'messages': [message()]}])
+    delivered = []
+    bridge.run_bridge(args(tmp_path, from_now=False, after_id=3, generation='g'), client,
+                      deliver=lambda *values: delivered.append(values), report=lambda _: None)
+    assert delivered[0][2]['id'] == 4
+    assert parse_qs(urlsplit(client.calls[1][0]).query)['after_id'] == ['3']
+
+
+def test_startup_ignores_other_routes_and_completed_requests(tmp_path):
+    records = [dict(message_id=2, to='architect', **{'from': 'builder'},
+                    channel='test:chat', state='answered'),
+               dict(message_id=3, to='other', **{'from': 'builder'},
+                    channel='test:chat', state='queued')]
+    client = FakeClient([{'generation': 'g', 'responses': records}])
+    assert bridge.startup_cursor(args(tmp_path, from_now=False), client, 'g', 3) == 3
+
+
+def test_startup_detects_generation_change(tmp_path):
+    client = FakeClient([{'generation': 'new', 'responses': []}])
+    with pytest.raises(bridge.BridgeError, match='broker changed'):
+        bridge.startup_cursor(args(tmp_path, from_now=False), client, 'g', 3)
+
+
+@pytest.mark.parametrize('tracked,nudge,expected', [(True, False, True),
+                                                  (False, False, False),
+                                                  (True, True, False)])
+def test_initial_request_resume_is_explicit_and_scoped(tmp_path, tracked, nudge, expected):
+    item = message(response_required=tracked)
+    if nudge:
+        item['nudge_for'] = 1
+    client = FakeClient([{'generation': 'g', 'total': 3},
+                         {'generation': 'g', 'total': 4, 'messages': [item]}])
+    delivered = []
+    bridge.run_bridge(args(tmp_path, resume_on_request=True), client,
+                      deliver=lambda *values: delivered.append(values), report=lambda _: None)
+    assert bool(delivered[0][2].get('_nudge_resume')) is expected
+
+
+def test_cli_recovery_options():
+    parsed = bridge.build_parser().parse_args([
+        '--thread', 'thread', '--repo', '.', '--channel', 'test:chat',
+        '--after-id', '0', '--generation', 'g', '--resume-on-request'])
+    assert parsed.after_id == 0 and parsed.generation == 'g' and parsed.resume_on_request
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_timeout_alert_resume_is_explicit_without_ack(tmp_path, enabled):
+    item = message(kind='signal', response_alert_for=1, response_state='timed_out')
+    client = FakeClient([{'generation': 'g', 'total': 3},
+                         {'generation': 'g', 'total': 4, 'messages': [item]}])
+    delivered = []
+    bridge.run_bridge(args(tmp_path, resume_on_alert=enabled), client,
+                      deliver=lambda *values: delivered.append(values), report=lambda _: None)
+    assert bool(delivered[0][2].get('_nudge_resume')) is enabled
+    assert '_response_command' not in delivered[0][2]

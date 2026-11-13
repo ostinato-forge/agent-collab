@@ -42,6 +42,8 @@ MAX_BODY_BYTES = 4096
 MAX_REQUEST_BYTES = 16384
 MAX_WAIT_SECONDS = 60.0
 MAX_HISTORY_LIMIT = 200
+MAX_RECEIVER_ROUTES = 256
+RECENT_POLL_SECONDS = 90.0
 VALID_KINDS = frozenset({"signal", "chat"})
 ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 CHANNEL_RE = re.compile(r"^[a-z0-9:_-]{1,96}$")
@@ -138,6 +140,8 @@ class MessageStore:
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._responses: dict[int, dict[str, Any]] = {}
+        self._receiver_routes: dict[tuple[str, str | None, str | None, str | None], dict[str, Any]] = {}
+        self._receiver_evictions = 0
         self._messages: list[dict[str, Any]] = []
         self._condition = threading.Condition()
         self._started_at = utc_now().isoformat()
@@ -390,6 +394,57 @@ class MessageStore:
                 limit=limit,
             )
 
+    def begin_receive(self, *, role: str, from_actor: str | None,
+                      channel: str | None, kind: str | None = None) -> tuple[tuple[str, str | None, str | None, str | None], dict[str, Any]]:
+        """Record an accepted receive request, not an adapter or model heartbeat."""
+        key = (role, from_actor, channel, kind)
+        with self._condition:
+            now = self._clock()
+            record = self._receiver_routes.get(key)
+            if record is None:
+                if len(self._receiver_routes) >= MAX_RECEIVER_ROUTES:
+                    oldest = min(self._receiver_routes, key=lambda route: (
+                        self._receiver_routes[route]["active_requests"] > 0,
+                        self._receiver_routes[route]["last_started"],
+                    ))
+                    del self._receiver_routes[oldest]
+                    self._receiver_evictions += 1
+                record = {"active_requests": 0, "last_started": now, "last_completed": None}
+                self._receiver_routes[key] = record
+            record["active_requests"] += 1
+            record["last_started"] = now
+            return key, record
+
+    def end_receive(self, token: tuple[tuple[str, str | None, str | None, str | None], dict[str, Any]]) -> None:
+        key, record = token
+        with self._condition:
+            # Clear and eviction invalidate old requests without reviving their records.
+            if self._receiver_routes.get(key) is record:
+                record["active_requests"] -= 1
+                record["last_completed"] = self._clock()
+
+    def _receiver_status_locked(self) -> dict[str, Any]:
+        now = self._clock()
+        routes = []
+        for (role, peer, channel, kind), record in self._receiver_routes.items():
+            started_age = max(0.0, now - record["last_started"])
+            completed = record["last_completed"]
+            completed_age = None if completed is None else max(0.0, now - completed)
+            active = record["active_requests"]
+            state = "polling" if active else (
+                "recent_poll" if completed_age is not None and completed_age <= RECENT_POLL_SECONDS
+                else "stale"
+            )
+            routes.append({"role": role, "from": peer, "channel": channel, "kind": kind,
+                           "state": state, "active_requests": active,
+                           "last_started_age_seconds": round(started_age, 3),
+                           "last_completed_age_seconds": None if completed_age is None else round(completed_age, 3)})
+        return {"meaning": "Observed receive requests only; not model activity or acknowledgement",
+                "null_filter_meaning": "Any value for that filter",
+                "recent_window_seconds": RECENT_POLL_SECONDS,
+                "capacity": MAX_RECEIVER_ROUTES, "evicted_routes": self._receiver_evictions,
+                "routes": routes}
+
     def status(self) -> dict[str, Any]:
         with self._condition:
             roles: dict[str, int] = {}
@@ -402,6 +457,7 @@ class MessageStore:
                 "by_role": roles,
                 "by_kind": kinds,
                 "started_at": self._started_at,
+                "receiver_activity": self._receiver_status_locked(),
                 "generation": self._generation,
             }
 
@@ -409,6 +465,8 @@ class MessageStore:
         with self._condition:
             self._messages.clear()
             self._responses.clear()
+            self._receiver_routes.clear()
+            self._receiver_evictions = 0
             self._generation = secrets.token_hex(16)
             self._condition.notify_all()
 
@@ -614,9 +672,16 @@ class BrokerHandler(BaseHTTPRequestHandler):
         filters.pop("to_role")
         wait = min(filters.pop("wait"), MAX_WAIT_SECONDS)
         expected_generation = parse_qs(parsed.query).get("generation", [None])[0]
-        self._json_response(self._store.receive_snapshot(
-            timeout=wait, expected_generation=expected_generation, **filters,
-        ))
+        token = self._store.begin_receive(role=filters["role"],
+                                          from_actor=filters["from_actor"], channel=filters["channel"],
+                                          kind=filters["kind"])
+        try:
+            payload = self._store.receive_snapshot(
+                timeout=wait, expected_generation=expected_generation, **filters,
+            )
+        finally:
+            self._store.end_receive(token)
+        self._json_response(payload)
 
     def _handle_history(self, parsed: Any) -> None:
         filters = self._parse_filters(parsed, require_role=False)

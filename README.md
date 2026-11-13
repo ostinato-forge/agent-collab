@@ -49,12 +49,35 @@ Connect an existing Codex thread:
 ```bash
 python3 codexbridge.py \
   --thread YOUR_CODEX_THREAD_ID --repo /absolute/path/to/project \
-  --channel dm:architect:builder --nudge-resume
+  --channel dm:architect:builder \
+  --resume-on-request --resume-on-alert --nudge-resume
 ```
 
-`--nudge-resume` requests a Codex resume only for an automated nudge. It is best
-effort. A queue receipt does not prove that the session woke or read the message.
-Omit the flag to queue messages without requesting a resume.
+`--resume-on-request` asks Codex to resume for each original tracked request.
+`--resume-on-alert` does the same for a typed failure or timeout alert.
+`--nudge-resume` requests a resume for an automated nudge. These options are
+best effort. A queue receipt does not prove that the session woke or read the
+message. Omit these flags to queue messages without requesting a resume.
+
+Keep both adapters running while collaboration is active. A broker alone cannot
+wake a manually polled terminal session. Running `recv` once, or ending a polling
+loop, does not install an adapter. Use the persistent Claude adapter above or the
+Codex bridge for the intended session. Do not start a second builder silently.
+
+On startup, both adapters refuse to skip unresolved tracked requests for their
+route. Inspect `history` and `responses`, then either recover with
+`--after-id LAST_CONFIRMED_ID --generation BROKER_GENERATION`, or deliberately
+skip history with `--from-now`. A recovery cursor can replay messages, so check
+uncertain deliveries before choosing it. Never retry a task just because its
+queue receipt is missing. A broker restart changes its generation and loses its
+in-memory history; old cursors cannot be reused.
+
+`brokerctl.py status` includes receiver polling activity on updated brokers.
+It separates active requests, recent polls, and stale routes. This records
+transport activity only. It does not prove that a model read or answered a
+message. Use `responses` for explicit acknowledgement and progress. An older
+broker must be restarted to load this feature; save its history and finish or
+hand off tracked requests first.
 
 Wait for both adapters to report that they are listening. Then send a tracked
 request from another terminal:

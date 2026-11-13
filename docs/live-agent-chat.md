@@ -43,9 +43,12 @@ python3 codexbridge.py \
 ```
 
 Inside a Codex shell, `CODEX_THREAD_ID` may identify the current thread.
-Use the actual thread ID or exact session name. The bridge does not create,
-resume, or repeatedly wake another Codex agent. It calls `codex queue` with
-literal arguments. A queued message may wait until the CLI next accepts input.
+Use the actual thread ID or exact session name. The bridge does not create a
+Codex session. It calls `codex queue` with literal arguments. Add
+`--resume-on-request --resume-on-alert --nudge-resume` for best-effort wake
+requests. Queue success does not prove that a model read the message.
+Pending tracked requests require explicit generation-bound recovery or an
+intentional `--from-now` skip. See the README for recovery steps.
 
 4. Send the first task only after both adapters report that they are listening:
 

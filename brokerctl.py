@@ -457,6 +457,22 @@ def command_start_session(
     return 0
 
 
+def visible_chat_message(message: dict[str, Any]) -> bool:
+    """Show chat and response alerts, without treating ordinary signals as chat."""
+    if message.get("kind") == "chat":
+        return True
+    if message.get("kind") != "signal":
+        raise RuntimeError("broker returned an invalid message kind")
+    if "response_alert_for" not in message and "response_state" not in message:
+        return False
+    if (type(message.get("response_alert_for")) is not int
+            or message["response_alert_for"] < 1
+            or message.get("response_state") not in ("failed", "timed_out")
+            or "response_required" in message or "nudge_for" in message):
+        raise RuntimeError("broker returned an invalid response alert")
+    return True
+
+
 def command_chat(
     args: argparse.Namespace,
     *,
@@ -464,8 +480,12 @@ def command_chat(
     token: str | None,
 ) -> int:
     channel = chat_channel(args.role, args.peer)
+    initial = _get_json(f"{base_url}/status", token=token)
+    generation, receive_cursor = initial.get("generation"), initial.get("total")
+    if not isinstance(generation, str) or not generation or type(receive_cursor) is not int or receive_cursor < 0:
+        raise RuntimeError("broker must provide a valid generation and cursor")
     history_payload = _get_json(
-        f"{base_url}/history?{urlencode({'channel': channel, 'kind': 'chat', 'limit': args.history})}",
+        f"{base_url}/history?{urlencode({'channel': channel, 'limit': args.history})}",
         token=token,
     )
 
@@ -476,20 +496,20 @@ def command_chat(
     )
 
     print_lock = threading.Lock()
-    last_seen_id = 0
     for message in history_payload.get("messages", []):
-        if isinstance(message, dict):
+        if (isinstance(message, dict) and type(message.get("id")) is int
+                and message["id"] <= receive_cursor and visible_chat_message(message)):
             print_message(message, print_lock=print_lock)
-            last_seen_id = max(last_seen_id, int(message.get("id", 0)))
 
     stop_event = threading.Event()
+    receiver_failed = threading.Event()
 
     def recv_loop() -> None:
-        nonlocal last_seen_id
+        nonlocal receive_cursor
         while not stop_event.is_set():
             try:
                 payload = _get_json(
-                    f"{base_url}/recv?{urlencode({'role': args.role, 'kind': 'chat', 'channel': channel, 'from': args.peer, 'after_id': last_seen_id, 'wait': 30})}",
+                    f"{base_url}/recv?{urlencode({'role': args.role, 'channel': channel, 'from': args.peer, 'after_id': receive_cursor, 'wait': 30, 'generation': generation})}",
                     token=token,
                 )
             except RuntimeError as exc:
@@ -498,11 +518,24 @@ def command_chat(
                 stop_event.wait(1.0)
                 continue
 
-            for message in payload.get("messages", []):
-                if not isinstance(message, dict):
-                    continue
-                last_seen_id = max(last_seen_id, int(message.get("id", 0)))
-                print_message(message, print_lock=print_lock)
+            try:
+                if payload.get("generation") != generation:
+                    raise RuntimeError("broker restarted or cleared; restart chat explicitly")
+                for message in payload.get("messages", []):
+                    if (not isinstance(message, dict) or type(message.get("id")) is not int
+                            or message["id"] <= receive_cursor or message.get("to") != args.role
+                            or message.get("from") != args.peer or message.get("channel") != channel):
+                        raise RuntimeError("broker returned an invalid chat route or cursor")
+                    visible = visible_chat_message(message)
+                    receive_cursor = message["id"]
+                    if visible:
+                        print_message(message, print_lock=print_lock)
+            except RuntimeError as exc:
+                receiver_failed.set()
+                stop_event.set()
+                with print_lock:
+                    print(f"[system] chat stopped: {exc}", file=sys.stderr, flush=True)
+                return
 
     receiver = threading.Thread(target=recv_loop, daemon=True)
     receiver.start()
@@ -513,7 +546,7 @@ def command_chat(
                 line = input()
             except EOFError:
                 break
-            if line.strip() in {"/quit", "/exit"}:
+            if stop_event.is_set() or line.strip() in {"/quit", "/exit"}:
                 break
             if not line.strip():
                 continue
@@ -525,17 +558,17 @@ def command_chat(
                     "body": line,
                     "kind": "chat",
                     "channel": channel,
+                    "generation": generation,
                 },
                 token=token,
             )
-            last_seen_id = max(last_seen_id, int(message.get("id", 0)))
             print_message(message, print_lock=print_lock)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
         receiver.join(timeout=1.0)
-    return 0
+    return 1 if receiver_failed.is_set() else 0
 
 
 def chat_channel(role: str, peer: str) -> str:

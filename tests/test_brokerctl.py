@@ -425,3 +425,128 @@ def test_start_session_updates_active_role_when_runtime_already_exists(
     ) == 0
 
     assert (runtime_dir / "active-role.txt").read_text(encoding="utf-8") == "builder\n"
+
+
+def test_chat_outgoing_send_cannot_skip_concurrent_incoming_message(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    sent = threading.Event()
+    displayed = threading.Event()
+    queries, posted = [], []
+    calls = 0
+
+    def get(url, **kwargs):
+        if url.endswith('/status'):
+            return {'generation': 'g', 'total': 0}
+        if '/history?' in url:
+            return {'messages': []}
+        query = parse_qs(urlsplit(url).query)
+        queries.append(query)
+        if len(queries) == 1:
+            assert sent.wait(2)
+            return {'generation': 'g', 'messages': []}
+        if len(queries) == 2:
+            assert query['after_id'] == ['0']
+            return {'generation': 'g', 'messages': [
+                {'id': 1, 'to': 'architect', 'from': 'builder', 'channel': 'dm:architect:builder',
+                 'kind': 'chat', 'body': 'concurrent peer message'}]}
+        displayed.wait(0.01)
+        return {'generation': 'g', 'messages': []}
+
+    def post(url, data, **kwargs):
+        posted.append(data)
+        sent.set()
+        return {'id': 2, **data}
+
+    original_print = brokerctl.print_message
+    def show(message, **kwargs):
+        original_print(message, **kwargs)
+        if message['id'] == 1:
+            displayed.set()
+
+    def read_input():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 'outgoing message'
+        assert displayed.wait(2)
+        return '/quit'
+
+    monkeypatch.setattr(brokerctl, '_get_json', get)
+    monkeypatch.setattr(brokerctl, '_post_json', post)
+    monkeypatch.setattr(brokerctl, 'print_message', show)
+    monkeypatch.setattr('builtins.input', read_input)
+    assert brokerctl.command_chat(SimpleNamespace(role='architect', peer='builder', history=20),
+                                  base_url='http://unused', token='unused') == 0
+    assert posted[0]['generation'] == 'g'
+    assert queries[0]['generation'] == ['g']
+    assert 'kind' not in queries[0]
+    assert 'concurrent peer message' in capsys.readouterr().out
+
+
+def test_chat_displays_timeout_alert_and_skips_ordinary_signal(monkeypatch, capsys):
+    from types import SimpleNamespace
+    ready = threading.Event()
+    seen = []
+    delivered = False
+    base = {'to': 'architect', 'from': 'builder', 'channel': 'dm:architect:builder', 'kind': 'signal'}
+    def get(url, **kwargs):
+        nonlocal delivered
+        if url.endswith('/status'):
+            return {'generation': 'g', 'total': 0}
+        if '/history?' in url:
+            return {'messages': []}
+        if not delivered:
+            delivered = True
+            return {'generation': 'g', 'messages': [
+                dict(base, id=1, body='ordinary signal'),
+                dict(base, id=2, body='request failed to respond', response_alert_for=9, response_state='timed_out')]}
+        ready.wait(0.01)
+        return {'generation': 'g', 'messages': []}
+    def show(message, **kwargs):
+        seen.append(message)
+        ready.set()
+    def read_input():
+        assert ready.wait(2)
+        return '/quit'
+    monkeypatch.setattr(brokerctl, '_get_json', get)
+    monkeypatch.setattr(brokerctl, 'print_message', show)
+    monkeypatch.setattr('builtins.input', read_input)
+    brokerctl.command_chat(SimpleNamespace(role='architect', peer='builder', history=20),
+                           base_url='http://unused', token='unused')
+    assert [message['id'] for message in seen] == [2]
+
+
+def test_chat_stops_on_generation_change_before_sending(monkeypatch, capsys):
+    from types import SimpleNamespace
+    cleared = threading.Event()
+    def get(url, **kwargs):
+        if url.endswith('/status'):
+            return {'generation': 'g', 'total': 4}
+        if '/history?' in url:
+            return {'messages': []}
+        return {'generation': 'new', 'messages': []}
+    original_print = print
+    def show(*args, **kwargs):
+        original_print(*args, **kwargs)
+        if args and 'chat stopped' in str(args[0]):
+            cleared.set()
+    def read_input():
+        assert cleared.wait(2)
+        return 'must not send after clear'
+    monkeypatch.setattr(brokerctl, '_get_json', get)
+    monkeypatch.setattr(brokerctl, '_post_json', lambda *a, **k: (_ for _ in ()).throw(AssertionError('must not send')))
+    monkeypatch.setattr('builtins.input', read_input)
+    monkeypatch.setattr('builtins.print', show)
+    assert brokerctl.command_chat(SimpleNamespace(role='architect', peer='builder', history=20),
+                                  base_url='http://unused', token='unused') == 1
+    assert 'restart chat explicitly' in capsys.readouterr().err
+
+
+def test_visible_chat_rejects_malformed_alerts():
+    import pytest
+    for change in ({'response_alert_for': True}, {'response_state': 'answered'},
+                   {'response_required': True}, {'nudge_for': 1}):
+        alert = {'kind': 'signal', 'response_alert_for': 1, 'response_state': 'failed', **change}
+        with pytest.raises(RuntimeError, match='invalid response alert'):
+            brokerctl.visible_chat_message(alert)
