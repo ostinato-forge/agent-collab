@@ -416,3 +416,116 @@ def test_receive_exception_closes_activity(monkeypatch):
         assert route["active_requests"] == 0
     finally:
         _stop_server(server, thread)
+
+
+def _tracked_response_fixture(store):
+    message = store.send(to="builder", from_actor="architect", kind="chat", channel="test:receipts",
+                         body="Inspect the build", response={"progress_timeout": 10, "max_nudges": 0})
+    return {"generation": store.status()["generation"], "message_id": message["id"], "actor": "builder"}
+
+
+def test_meaningful_receipts_notify_requester_without_creating_response_loops():
+    store = broker.MessageStore()
+    request = _tracked_response_fixture(store)
+    for state in ("acknowledged", "working", "answered"):
+        store.respond(**request, state=state, detail=f"Detail for {state}")
+    updates = store.recv(role="architect")
+    assert [event["response_state"] for event in updates] == ["acknowledged", "working", "answered"]
+    for event in updates:
+        assert event["kind"] == "signal" and event["from"] == "builder"
+        assert event["to"] == "architect" and event["channel"] == "test:receipts"
+        assert event["response_update_for"] == request["message_id"]
+        assert f"Detail for {event['response_state']}" in event["body"]
+        assert not {"response_required", "nudge_for", "response_alert_for"} & event.keys()
+    assert len(store.responses()["responses"]) == 1
+    assert len(store.recv(role="builder")) == 1
+    with pytest.raises(ValueError, match="not tracked"):
+        store.respond(generation=request["generation"], message_id=updates[-1]["id"],
+                      actor="architect", state="acknowledged")
+    assert store.responses()["responses"][0]["state"] == "answered"
+
+
+@pytest.mark.parametrize("state", ["acknowledged", "working"])
+def test_duplicate_receipts_emit_no_update_or_deadline_extension(state):
+    now = [0.0]
+    store = broker.MessageStore(clock=lambda: now[0])
+    request = _tracked_response_fixture(store)
+    original = store.respond(**request, state=state, detail="same")
+    now[0] = 5.0
+    assert store.respond(**request, state=state, detail="same") == original
+    if state == "acknowledged":
+        assert store.respond(**request, state=state, detail="different acknowledgement") == original
+    assert len(store.recv(role="architect")) == 1
+    now[0] = 10.0
+    store.check_deadlines()
+    assert store.responses()["responses"][0]["state"] == "timed_out"
+    events = store.recv(role="architect")
+    assert len(events) == 2 and events[-1]["response_state"] == "timed_out"
+    assert "response_update_for" not in events[-1]
+
+
+def test_fresh_working_detail_emits_one_update():
+    store = broker.MessageStore()
+    request = _tracked_response_fixture(store)
+    store.respond(**request, state="working", detail="first check")
+    store.respond(**request, state="working", detail="second check")
+    assert len(store.recv(role="architect")) == 2
+
+
+def test_failed_receipt_emits_only_existing_failure_alert():
+    store = broker.MessageStore()
+    request = _tracked_response_fixture(store)
+    store.respond(**request, state="failed", detail="check failed")
+    events = store.recv(role="architect")
+    assert len(events) == 1
+    assert events[0]["response_alert_for"] == request["message_id"]
+    assert events[0]["response_state"] == "failed"
+    assert "response_update_for" not in events[0]
+
+
+def test_rejected_receipts_emit_no_update_and_cannot_change_terminal_state():
+    store = broker.MessageStore()
+    request = _tracked_response_fixture(store)
+    for change in ({"generation": "old"}, {"actor": "other"}, {"message_id": 999}, {"detail": "bad\ntext"}):
+        with pytest.raises((ValueError, TypeError)):
+            store.respond(**{**request, "state": "working", **change})
+        assert store.recv(role="architect") == []
+    store.respond(**request, state="working")
+    with pytest.raises(ValueError, match="backwards"):
+        store.respond(**request, state="acknowledged")
+    assert len(store.recv(role="architect")) == 1
+    store.respond(**request, state="answered")
+    for state in ("answered", "working", "failed"):
+        with pytest.raises(ValueError, match="terminal"):
+            store.respond(**request, state=state)
+    assert len(store.recv(role="architect")) == 2
+    assert store.responses()["responses"][0]["state"] == "answered"
+
+
+def test_receipt_update_generation_clear_rejects_old_request():
+    store = broker.MessageStore()
+    old_request = _tracked_response_fixture(store)
+    store.respond(**old_request, state="working")
+    store.clear()
+    new_request = _tracked_response_fixture(store)
+    assert new_request["message_id"] == old_request["message_id"]
+    assert new_request["generation"] != old_request["generation"]
+    with pytest.raises(ValueError, match="generation"):
+        store.respond(**old_request, state="answered")
+    assert store.recv(role="architect") == []
+    store.respond(**new_request, state="answered")
+    assert len(store.recv(role="architect")) == 1
+
+
+@pytest.mark.parametrize("detail", ["", "a" * broker.MAX_BODY_BYTES, "é" * (broker.MAX_BODY_BYTES // 2)])
+def test_receipt_update_body_is_bounded_without_truncating_record(detail):
+    store = broker.MessageStore()
+    request = _tracked_response_fixture(store)
+    result = store.respond(**request, state="answered", detail=detail)
+    event = store.recv(role="architect")[0]
+    assert result["detail"] == detail
+    assert len(event["body"].encode("utf-8")) <= broker.MAX_BODY_BYTES
+    if detail:
+        assert event["body"].endswith(" [truncated; inspect responses]")
+    else:
+        assert "truncated" not in event["body"]

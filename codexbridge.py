@@ -212,7 +212,14 @@ def run_bridge(
                     or len(body.encode("utf-8")) > 4096
                     or any(ord(c) < 32 or ord(c) == 127 for c in body)):
                 raise BridgeError("broker returned an invalid or out-of-order chat message")
-            if message.get("kind") == "signal" and not alert:
+            update = (message.get("kind") == "signal"
+                      and "response_update_for" in message)
+            if update and (type(message["response_update_for"]) is not int
+                    or message["response_update_for"] < 1
+                    or message.get("response_state") not in ("acknowledged", "working", "answered")
+                    or any(key in message for key in ("response_required", "nudge_for", "response_alert_for"))):
+                raise BridgeError("broker returned an invalid response update")
+            if message.get("kind") == "signal" and not (alert or update):
                 cursor = message_id
                 continue
             remaining = deadline - clock()
@@ -222,8 +229,9 @@ def run_bridge(
             prepared = dict(message)
             prepared.pop("_response_command", None)
             prepared.pop("_nudge_resume", None)
-            number = None if alert else tracked_id(message)
-            if alert and getattr(args, "resume_on_alert", False):
+            number = None if (alert or update) else tracked_id(message)
+            if (alert and getattr(args, "resume_on_alert", False)) or (
+                    update and getattr(args, "resume_on_response", False)):
                 prepared["_nudge_resume"] = True
             if number is not None:
                 command = [sys.executable, str(Path(__file__).with_name("brokerctl.py")),
@@ -289,6 +297,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generation", help="broker generation for recovery cursor")
     parser.add_argument("--from-now", action="store_true",
                         help="intentionally skip history, including pending requests")
+    parser.add_argument("--resume-on-response", action="store_true",
+                        help="request best-effort resume for untracked response updates")
     parser.add_argument("--resume-on-alert", action="store_true",
                         help="request best-effort resume for typed failure/timeout alerts")
     parser.add_argument("--resume-on-request", action="store_true",

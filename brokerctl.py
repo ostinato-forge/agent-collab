@@ -463,6 +463,12 @@ def visible_chat_message(message: dict[str, Any]) -> bool:
         return True
     if message.get("kind") != "signal":
         raise RuntimeError("broker returned an invalid message kind")
+    if "response_update_for" in message:
+        if (type(message["response_update_for"]) is not int or message["response_update_for"] < 1
+                or message.get("response_state") not in ("acknowledged", "working", "answered")
+                or any(key in message for key in ("response_required", "nudge_for", "response_alert_for"))):
+            raise RuntimeError("broker returned an invalid response update")
+        return True
     if "response_alert_for" not in message and "response_state" not in message:
         return False
     if (type(message.get("response_alert_for")) is not int

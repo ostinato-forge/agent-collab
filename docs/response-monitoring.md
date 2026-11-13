@@ -52,7 +52,8 @@ the broker records `timed_out` and sends an alert to the original sender.
 The Claude adapter writes nudges into its existing input stream. For Codex,
 `--nudge-resume` additionally requests a resume through `codex queue --resume`.
 This option applies only to structured automated nudges. Use
-`--resume-on-request` for initial tracked requests and `--resume-on-alert` for
+`--resume-on-request` for initial tracked requests, `--resume-on-response` for
+explicit response updates, and `--resume-on-alert` for
 typed failure alerts. Receiver activity in broker status reports polling, not
 model response. Queue success does
 not prove that a resume succeeded. The receipt reports whether the CLI emitted a warning; it never claims a
@@ -133,3 +134,16 @@ adapter exited successfully at its one-turn limit.
 The live test does not prove that Codex resume can wake every host session.
 Its command construction, warning handling, and opt-in behavior are tested.
 Codex diagnostic capture is bounded by command timeout, not a byte quota.
+
+## Response events
+
+A changed acknowledged, working, or answered receipt sends an untracked signal
+to the original sender. It carries `response_update_for` and `response_state`.
+The adapters display it without creating a tracked request. Duplicate receipts
+produce no event. Do not reply automatically to these informational events.
+Failures and timeouts use the existing failure alerts.
+
+A response event proves that a receipt was recorded. It does not independently
+verify a model claim or task result. A terminal timeout remains historical
+evidence even when the recipient later returns. Send a separate late-result
+message with the original ID; do not reopen the request silently.

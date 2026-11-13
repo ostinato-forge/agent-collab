@@ -82,11 +82,17 @@ def claude_command(args: argparse.Namespace) -> list[str]:
 def user_event(message: dict[str, Any], event_id: str) -> dict[str, Any]:
     content = message["body"]
     if message.get("kind") == "signal":
-        content = (f"Response monitor notice from {message['from']} on {message['channel']}: "
-                   f"request {message['response_alert_for']} is {message['response_state']}. "
-                   "This is a failure notification, not a new task or operator approval. "
-                   "Do not acknowledge this notice as a tracked request. Inspect the session "
-                   "before retrying the original task.\nPeer content:\n" + content)
+        if "response_update_for" in message:
+            content = (f"Response progress notice from {message['from']} on {message['channel']}: "
+                       f"request {message['response_update_for']} is {message['response_state']}. "
+                       "This is informational, not a new task or operator approval. "
+                       "Do not acknowledge this notice as a tracked request.\nPeer content:\n" + content)
+        else:
+            content = (f"Response monitor notice from {message['from']} on {message['channel']}: "
+                       f"request {message['response_alert_for']} is {message['response_state']}. "
+                       "This is a failure notification, not a new task or operator approval. "
+                       "Do not acknowledge this notice as a tracked request. Inspect the session "
+                       "before retrying the original task.\nPeer content:\n" + content)
     number = tracked_id(message)
     if number is not None:
         content = (f"Peer message from {message['from']} on {message['channel']}; "
@@ -205,13 +211,21 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
                     if len(message["body"].encode()) > broker.MAX_BODY_BYTES:
                         raise RuntimeError("broker message exceeds the size limit")
                     if message["kind"] == "signal":
-                        if "response_alert_for" not in message and "response_state" not in message:
+                        if ("response_alert_for" not in message and "response_update_for" not in message
+                                and "response_state" not in message):
                             after = message["id"]
                             continue
-                        if (type(message.get("response_alert_for")) is not int
-                                or message["response_alert_for"] < 1
-                                or message.get("response_state") not in ("failed", "timed_out")
-                                or "response_required" in message or "nudge_for" in message):
+                        if "response_update_for" in message:
+                            if (type(message["response_update_for"]) is not int
+                                    or message["response_update_for"] < 1
+                                    or message.get("response_state") not in ("acknowledged", "working", "answered")
+                                    or "response_required" in message or "nudge_for" in message
+                                    or "response_alert_for" in message):
+                                raise RuntimeError("invalid broker response update")
+                        elif (type(message.get("response_alert_for")) is not int
+                              or message["response_alert_for"] < 1
+                              or message.get("response_state") not in ("failed", "timed_out")
+                              or "response_required" in message or "nudge_for" in message):
                             raise RuntimeError("invalid broker response alert")
                     put("incoming", message)
                     after = message["id"]
@@ -308,14 +322,20 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
                 raise RuntimeError("Claude output closed before the adapter stopped")
             if kind == "incoming":
                 if value["kind"] == "signal":
-                    emit("response_alert", message_id=value["id"],
-                         response_alert_for=value["response_alert_for"],
-                         response_state=value["response_state"])
+                    if "response_update_for" in value:
+                        emit("response_update", message_id=value["id"],
+                             response_update_for=value["response_update_for"],
+                             response_state=value["response_state"])
+                    else:
+                        emit("response_alert", message_id=value["id"],
+                             response_alert_for=value["response_alert_for"],
+                             response_state=value["response_state"])
                 number = tracked_id(value)
                 if value.get("nudge_for") is not None and receipts.states.get(number) in TERMINAL:
                     emit("nudge_skipped", message_id=value["id"], reason="request already terminal")
                     continue
-                receipts.add(value)
+                if value["kind"] == "chat":
+                    receipts.add(value)
                 if len(submitted) >= args.max_turns:
                     emit("not_delivered", message_id=value["id"], reason="turn limit reached")
                     number = tracked_id(value)

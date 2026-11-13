@@ -550,3 +550,14 @@ def test_visible_chat_rejects_malformed_alerts():
         alert = {'kind': 'signal', 'response_alert_for': 1, 'response_state': 'failed', **change}
         with pytest.raises(RuntimeError, match='invalid response alert'):
             brokerctl.visible_chat_message(alert)
+
+
+def test_visible_chat_shows_response_updates_without_accepting_forged_tracking():
+    import pytest
+    base = {'kind': 'signal', 'response_update_for': 1, 'response_state': 'answered'}
+    assert brokerctl.visible_chat_message(base)
+    for change in ({'response_update_for': True}, {'response_update_for': 0},
+                   {'response_state': 'failed'}, {'response_required': True},
+                   {'nudge_for': 1}, {'response_alert_for': 1}):
+        with pytest.raises(RuntimeError, match='invalid response update'):
+            brokerctl.visible_chat_message({**base, **change})

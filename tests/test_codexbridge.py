@@ -376,3 +376,29 @@ def test_timeout_alert_resume_is_explicit_without_ack(tmp_path, enabled):
                       deliver=lambda *values: delivered.append(values), report=lambda _: None)
     assert bool(delivered[0][2].get('_nudge_resume')) is enabled
     assert '_response_command' not in delivered[0][2]
+
+
+@pytest.mark.parametrize('state', ['acknowledged', 'working', 'answered'])
+def test_response_update_is_informational_and_can_wake(tmp_path, state):
+    item = message(kind='signal', response_update_for=1, response_state=state)
+    client = FakeClient([{'generation': 'g', 'total': 3},
+                         {'generation': 'g', 'total': 4, 'messages': [item]}])
+    delivered = []
+    bridge.run_bridge(args(tmp_path, resume_on_response=True), client,
+                      deliver=lambda *values: delivered.append(values), report=lambda _: None)
+    assert delivered[0][2]['_nudge_resume'] is True
+    assert '_response_command' not in delivered[0][2]
+    assert not hasattr(client, 'post')
+
+
+@pytest.mark.parametrize('change', [{'response_update_for': True}, {'response_update_for': 0},
+    {'response_state': 'failed'}, {'response_required': False}, {'nudge_for': 1},
+    {'response_alert_for': 1}])
+def test_malformed_response_update_is_refused(tmp_path, change):
+    item = message(kind='signal', response_update_for=1, response_state='answered')
+    item.update(change)
+    client = FakeClient([{'generation': 'g', 'total': 3},
+                         {'generation': 'g', 'total': 4, 'messages': [item]}])
+    with pytest.raises(bridge.BridgeError, match='invalid response update'):
+        bridge.run_bridge(args(tmp_path), client,
+                          deliver=lambda *unused: pytest.fail('must not deliver'), report=lambda _: None)

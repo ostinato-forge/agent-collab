@@ -50,10 +50,11 @@ Connect an existing Codex thread:
 python3 codexbridge.py \
   --thread YOUR_CODEX_THREAD_ID --repo /absolute/path/to/project \
   --channel dm:architect:builder \
-  --resume-on-request --resume-on-alert --nudge-resume
+  --resume-on-request --resume-on-response --resume-on-alert --nudge-resume
 ```
 
 `--resume-on-request` asks Codex to resume for each original tracked request.
+`--resume-on-response` does the same for explicit response updates.
 `--resume-on-alert` does the same for a typed failure or timeout alert.
 `--nudge-resume` requests a resume for an automated nudge. These options are
 best effort. A queue receipt does not prove that the session woke or read the
@@ -95,6 +96,13 @@ The recipient must explicitly acknowledge the original message ID. Fresh
 progress renews the progress deadline. Duplicate or unrelated output does not.
 Nudges have a fixed lifetime budget; progress does not replenish it. A final
 answer, failure, or timeout closes the tracked request.
+
+Acknowledgement, progress, and completion also produce untracked response
+update events for the original sender. Duplicate receipts produce no event.
+These events are informational: do not acknowledge an acknowledgement or start
+a new task in response. Failure and timeout keep their existing alerts.
+A timed-out request stays terminal. Report a late result in a separate message
+that names the original ID; do not erase the timeout or silently restart work.
 
 To watch and participate:
 

@@ -247,8 +247,28 @@ class MessageStore:
                     self._response_alert(record)
             else:
                 self._set_response_deadline(record, record["policy"]["progress_timeout"])
+            if state != "failed":
+                self._response_update(record)
             self._condition.notify_all()
             return self._public_response(record)
+
+    def _response_update(self, record: dict[str, Any]) -> None:
+        """Notify the requester of an accepted receipt without requesting a reply."""
+        body = (f"Response update: message {record['message_id']} to {record['to']} "
+                f"is {record['state']}.")
+        if record["detail"]:
+            body += " " + record["detail"]
+        encoded = body.encode("utf-8")
+        if len(encoded) > MAX_BODY_BYTES:
+            suffix = " [truncated; inspect responses]"
+            body = (encoded[:MAX_BODY_BYTES - len(suffix.encode("utf-8"))]
+                    .decode("utf-8", errors="ignore") + suffix)
+        message = self.send(
+            to=record["from"], from_actor=record["to"], kind="signal",
+            channel=record["channel"], body=body,
+        )
+        self._messages[message["id"] - 1].update(
+            response_update_for=record["message_id"], response_state=record["state"])
 
     def _response_alert(self, record: dict[str, Any]) -> None:
         message = self.send(

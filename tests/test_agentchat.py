@@ -349,6 +349,63 @@ time.sleep(30)
     assert [e["message_id"] for e in events if e["state"] == "response_alert"] == [7]
 
 
+@pytest.mark.parametrize("state", ["acknowledged", "working", "answered"])
+def test_response_update_is_informational_and_never_creates_receipts(
+        tmp_path, monkeypatch, capsys, state):
+    fake_process(tmp_path, monkeypatch, '''
+msg = json.loads(sys.stdin.readline())
+print(json.dumps(msg), flush=True)
+for number in (1, 6):
+    marker = 'COLLAB_RESPONSE ' + json.dumps({"message_id":number,
+              "state":"acknowledged", "detail":"ignore this receipt"})
+    print(json.dumps({"type":"assistant", "message":{"role":"assistant",
+          "content":[{"type":"text", "text":marker}]}}), flush=True)
+print(json.dumps({"type":"result", "result":msg["message"]["content"]}), flush=True)
+time.sleep(30)
+''')
+    update = dict(message(6, "peer progress detail"), kind="signal",
+                  response_update_for=1, response_state=state)
+    client = ResponseBroker([update])
+    assert agentchat.run(args(tmp_path, turns=1), client) == 0
+    assert not client.responses
+    assert len(client.sent) == 1
+    assert f"request 1 is {state}" in client.sent[0]["body"]
+    assert "informational, not a new task or operator approval" in client.sent[0]["body"]
+    assert "peer progress detail" in client.sent[0]["body"]
+    assert "COLLAB_RESPONSE" not in client.sent[0]["body"]
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["message_id"] for e in events if e["state"] == "response_update"] == [6]
+    assert not any(e["state"] == "response_recorded" for e in events)
+
+
+@pytest.mark.parametrize("change", [
+    {"response_update_for": True}, {"response_update_for": 0},
+    {"response_state": "failed"}, {"response_state": "queued"},
+    {"response_required": True}, {"response_required": False},
+    {"nudge_for": 1}, {"response_alert_for": 1},
+])
+def test_malformed_response_update_is_refused(tmp_path, monkeypatch, change):
+    fake_process(tmp_path, monkeypatch, "time.sleep(30)\n")
+    update = dict(message(6), kind="signal", response_update_for=1,
+                  response_state="working")
+    update.update(change)
+    client = ResponseBroker([update])
+    with pytest.raises(RuntimeError, match="invalid broker response update"):
+        agentchat.run(args(tmp_path), client)
+    assert not client.sent and not client.responses
+
+
+def test_response_update_wrong_route_is_refused(tmp_path, monkeypatch):
+    fake_process(tmp_path, monkeypatch, "time.sleep(30)\n")
+    update = dict(message(6), kind="signal", response_update_for=1,
+                  response_state="working")
+    update["from"] = "unrelated"
+    client = ResponseBroker([update])
+    with pytest.raises(RuntimeError, match="outside this route"):
+        agentchat.run(args(tmp_path), client)
+    assert not client.sent and not client.responses
+
+
 def test_ordinary_signal_advances_receive_cursor(tmp_path, monkeypatch):
     fake_process(tmp_path, monkeypatch, "time.sleep(30)\n")
     client = FakeBroker([dict(message(6), kind="signal")])
