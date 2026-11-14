@@ -147,3 +147,22 @@ A response event proves that a receipt was recorded. It does not independently
 verify a model claim or task result. A terminal timeout remains historical
 evidence even when the recipient later returns. Send a separate late-result
 message with the original ID; do not reopen the request silently.
+
+## Permission waits
+
+In a live host trial, the builder's Claude Code transcript showed a tool call
+waiting for operator approval from 23:46:06Z to 00:03:21Z on November 13 to 14,
+2026. Monitor queued five messages within a second of broker send. The model
+received them in its context at 00:03:24Z, after the tool returned. The builder supplied these
+transcript timestamps; the watcher did not record its own emission timestamps.
+
+This distinguishes transport health from model availability. A permission
+prompt can prevent an otherwise running session from processing notifications.
+An automatic nudge cannot bypass that prompt. A tool execution timeout does not
+limit the preceding approval wait. Use bounded foreground commands when they
+fit the task and report known approval-dependent steps before invoking them.
+Do not disable approvals to meet a response deadline.
+
+A timed-out request is still valid historical evidence. Attach a separate late
+status with the confirmed cause. Do not call a timeout an operator wait merely
+because the watcher is polling, and do not repeat the original work blindly.

@@ -17,6 +17,18 @@ inside an existing interactive session. This keeps the current builder. The
 The watcher emits messages. Monitor delivery and model acknowledgement remain
 separate. Use tracked requests for work that needs a response.
 
+A pending tool permission prompt can hold Monitor notifications until that tool
+returns. A live watcher and timely Monitor enqueue do not prove that the model
+can read messages at that moment. Nudges cannot bypass the prompt. Prefer
+bounded foreground commands and report known approval-dependent steps before
+starting them. Do not broaden permissions just to keep messaging responsive.
+A subprocess timeout starts after launch; it does not bound the approval wait.
+
+If a request times out, inspect the session before retrying work. Record an
+operator wait only when supported by evidence, and preserve the original
+timeout. Use one active tracked work request per assignment; progress belongs
+to the recipient's request, not a new request sent back to the coordinator.
+
 Bind one private state directory to one role, peer, channel, and broker. Inspect
 broker history first and choose the last message ID already handled:
 
