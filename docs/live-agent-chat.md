@@ -97,7 +97,9 @@ Claude defaults to ten submitted messages and a 30-minute runtime. Codex
 defaults to ten queued messages and a one-hour runtime. Set explicit bounds
 with each command's limit flags. A pending HTTP request and child cleanup can
 add shutdown time beyond the runtime bound. Stop an adapter with Ctrl+C when
-finished.
+finished. When the Codex bridge stops after it starts listening, it sends its
+peer one best-effort `[bridge]` signal with the reason, the queued count, and
+the last delivered message ID.
 
 Both adapters start after existing messages. They do not replay old tasks.
 The broker now returns an opaque generation with each atomic receive snapshot.

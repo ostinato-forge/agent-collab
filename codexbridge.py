@@ -169,6 +169,21 @@ def queue_message(thread: str, repo: Path, message: dict[str, Any], timeout: flo
     return None
 
 
+def notify_stop(client: BrokerClient, args: argparse.Namespace, reason: str,
+                queued: int, last_id: int | None) -> None:
+    """Tell the peer once that delivery stopped. Best effort: the broker may be the reason."""
+    # Keep only the first clause of an error, as one line. The broker refuses control characters.
+    reason = "".join(c if ord(c) >= 32 and ord(c) != 127 else " " for c in reason.split(";")[0])
+    reason = " ".join(reason.split())[:120] or "unknown"
+    body = (f"[bridge] delivery to {args.role} stopped: {reason}; queued {queued}; "
+            f"last id {'none' if last_id is None else last_id}; start a new bridge to resume")
+    try:
+        client.post("/send", {"to": args.peer, "from": args.role, "channel": args.channel,
+                              "kind": "signal", "body": body}, timeout=5)
+    except Exception:
+        pass
+
+
 def run_bridge(
     args: argparse.Namespace, client: BrokerClient, *,
     deliver: Callable[[str, Path, dict[str, Any], float], None] = queue_message,
@@ -180,95 +195,109 @@ def run_bridge(
     high_water = cursor
     cursor = startup_cursor(args, client, generation, cursor)
     report({"state": "listening", "after_id": cursor, "generation": generation})
-    queued = 0
-    while queued < args.max_messages:
-        remaining = deadline - clock()
-        if remaining <= 0:
-            report({"state": "stopped", "reason": "runtime limit", "queued": queued})
-            return queued
-        wait = min(30, max(1, math.ceil(remaining)))
-        query = urlencode({"role": args.role, "from": args.peer, "channel": args.channel,
-                           "after_id": cursor, "wait": wait, "generation": generation})
-        payload = client.get("/recv?" + query, timeout=min(wait + 2, remaining))
-        current_generation, total = snapshot(payload)
-        if current_generation != generation or total < high_water:
-            raise BridgeError("broker restarted or cleared; start a new bridge explicitly")
-        high_water = total
-        messages = payload.get("messages")
-        if not isinstance(messages, list):
-            raise BridgeError("broker returned an invalid message list")
-        for message in messages:
-            if not isinstance(message, dict):
-                raise BridgeError("broker returned an invalid message")
-            message_id, body = message.get("id"), message.get("body")
-            alert = (message.get("kind") == "signal"
-                     and type(message.get("response_alert_for")) is int
-                     and message["response_alert_for"] > 0
-                     and message.get("response_state") in ("timed_out", "failed"))
-            if (type(message_id) is not int or not cursor < message_id <= total
-                    or message.get("to") != args.role or message.get("from") != args.peer
-                    or message.get("channel") != args.channel or message.get("kind") not in ("chat", "signal")
-                    or not isinstance(body, str) or not body.strip()
-                    or len(body.encode("utf-8")) > 4096
-                    or any(ord(c) < 32 or ord(c) == 127 for c in body)):
-                raise BridgeError("broker returned an invalid or out-of-order chat message")
-            update = (message.get("kind") == "signal"
-                      and "response_update_for" in message)
-            if update and (type(message["response_update_for"]) is not int
-                    or message["response_update_for"] < 1
-                    or message.get("response_state") not in ("acknowledged", "working", "answered")
-                    or any(key in message for key in ("response_required", "nudge_for", "response_alert_for"))):
-                raise BridgeError("broker returned an invalid response update")
-            if message.get("kind") == "signal" and not (alert or update):
-                cursor = message_id
-                continue
+    queued, last_id, reason = 0, None, "unexpected error"
+    try:
+        while queued < args.max_messages:
             remaining = deadline - clock()
             if remaining <= 0:
-                report({"state": "stopped", "reason": "runtime limit", "queued": queued})
+                reason = "runtime limit"
+                report({"state": "stopped", "reason": reason, "queued": queued})
                 return queued
-            prepared = dict(message)
-            prepared.pop("_response_command", None)
-            prepared.pop("_nudge_resume", None)
-            number = None if (alert or update) else tracked_id(message)
-            if (alert and getattr(args, "resume_on_alert", False)) or (
-                    update and getattr(args, "resume_on_response", False)):
-                prepared["_nudge_resume"] = True
-            if number is not None:
-                command = [sys.executable, str(Path(__file__).with_name("brokerctl.py")),
-                           "--port", str(getattr(args, "port", 9111)),
-                           "--token-file", str(getattr(args, "token_file", DEFAULT_TOKEN_FILE)),
-                           "respond", "--message-id", str(number), "--generation", generation,
-                           "--actor", args.role, "--state", "acknowledged"]
-                prepared["_response_command"] = shlex.join(command)
-                prepared["_nudge_resume"] = (getattr(args, "nudge_resume", False)
-                    and type(message.get("nudge_for")) is int) or (
-                        getattr(args, "resume_on_request", False)
-                        and "nudge_for" not in message)
-            try:
-                delivery = deliver(args.thread, args.repo, prepared, min(args.queue_timeout, remaining))
-            except Exception:
+            wait = min(30, max(1, math.ceil(remaining)))
+            query = urlencode({"role": args.role, "from": args.peer, "channel": args.channel,
+                               "after_id": cursor, "wait": wait, "generation": generation})
+            payload = client.get("/recv?" + query, timeout=min(wait + 2, remaining))
+            current_generation, total = snapshot(payload)
+            if current_generation != generation or total < high_water:
+                raise BridgeError("broker restarted or cleared; start a new bridge explicitly")
+            high_water = total
+            messages = payload.get("messages")
+            if not isinstance(messages, list):
+                raise BridgeError("broker returned an invalid message list")
+            for message in messages:
+                if not isinstance(message, dict):
+                    raise BridgeError("broker returned an invalid message")
+                message_id, body = message.get("id"), message.get("body")
+                alert = (message.get("kind") == "signal"
+                         and type(message.get("response_alert_for")) is int
+                         and message["response_alert_for"] > 0
+                         and message.get("response_state") in ("timed_out", "failed"))
+                if (type(message_id) is not int or not cursor < message_id <= total
+                        or message.get("to") != args.role or message.get("from") != args.peer
+                        or message.get("channel") != args.channel
+                        or message.get("kind") not in ("chat", "signal")
+                        or not isinstance(body, str) or not body.strip()
+                        or len(body.encode("utf-8")) > 4096
+                        or any(ord(c) < 32 or ord(c) == 127 for c in body)):
+                    raise BridgeError("broker returned an invalid or out-of-order chat message")
+                update = (message.get("kind") == "signal"
+                          and "response_update_for" in message)
+                if update and (type(message["response_update_for"]) is not int
+                        or message["response_update_for"] < 1
+                        or message.get("response_state") not in ("acknowledged", "working", "answered")
+                        or any(key in message
+                               for key in ("response_required", "nudge_for", "response_alert_for"))):
+                    raise BridgeError("broker returned an invalid response update")
+                if message.get("kind") == "signal" and not (alert or update):
+                    cursor = message_id
+                    continue
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    reason = "runtime limit"
+                    report({"state": "stopped", "reason": reason, "queued": queued})
+                    return queued
+                prepared = dict(message)
+                prepared.pop("_response_command", None)
+                prepared.pop("_nudge_resume", None)
+                number = None if (alert or update) else tracked_id(message)
+                if (alert and getattr(args, "resume_on_alert", False)) or (
+                        update and getattr(args, "resume_on_response", False)):
+                    prepared["_nudge_resume"] = True
                 if number is not None:
-                    try:
-                        client.post("/response", {"generation": generation, "actor": args.role,
-                            "message_id": number, "state": "failed",
-                            "detail": "Codex enqueue failed; delivery may be uncertain"}, timeout=5)
-                    except Exception:
-                        report({"state": "response_report_failed", "message_id": number})
-                raise
-            if isinstance(delivery, dict):
-                report({**delivery, "message_id": message_id})
-            if alert:
-                report({"state": "response_alert", "message_id": message_id,
-                        "response_alert_for": message["response_alert_for"],
-                        "response_state": message["response_state"]})
-            # Queue success is not a read receipt or a completed model turn.
-            cursor = message_id
-            queued += 1
-            report({"state": "queued_to_codex", "message_id": cursor})
-            if queued >= args.max_messages:
-                break
-    report({"state": "stopped", "reason": "message limit", "queued": queued})
-    return queued
+                    command = [sys.executable, str(Path(__file__).with_name("brokerctl.py")),
+                               "--port", str(getattr(args, "port", 9111)),
+                               "--token-file", str(getattr(args, "token_file", DEFAULT_TOKEN_FILE)),
+                               "respond", "--message-id", str(number), "--generation", generation,
+                               "--actor", args.role, "--state", "acknowledged"]
+                    prepared["_response_command"] = shlex.join(command)
+                    prepared["_nudge_resume"] = (getattr(args, "nudge_resume", False)
+                        and type(message.get("nudge_for")) is int) or (
+                            getattr(args, "resume_on_request", False)
+                            and "nudge_for" not in message)
+                try:
+                    delivery = deliver(args.thread, args.repo, prepared, min(args.queue_timeout, remaining))
+                except Exception:
+                    if number is not None:
+                        try:
+                            client.post("/response", {"generation": generation, "actor": args.role,
+                                "message_id": number, "state": "failed",
+                                "detail": "Codex enqueue failed; delivery may be uncertain"}, timeout=5)
+                        except Exception:
+                            report({"state": "response_report_failed", "message_id": number})
+                    raise
+                if isinstance(delivery, dict):
+                    report({**delivery, "message_id": message_id})
+                if alert:
+                    report({"state": "response_alert", "message_id": message_id,
+                            "response_alert_for": message["response_alert_for"],
+                            "response_state": message["response_state"]})
+                # Queue success is not a read receipt or a completed model turn.
+                cursor = last_id = message_id
+                queued += 1
+                report({"state": "queued_to_codex", "message_id": cursor})
+                if queued >= args.max_messages:
+                    break
+        reason = "message limit"
+        report({"state": "stopped", "reason": reason, "queued": queued})
+        return queued
+    except KeyboardInterrupt:
+        reason = "interrupted"
+        raise
+    except BridgeError as exc:
+        reason = str(exc)
+        raise
+    finally:
+        notify_stop(client, args, reason, queued, last_id)
 
 
 def bounded_int(low: int, high: int):

@@ -289,7 +289,7 @@ def test_tracked_enqueue_failure_is_reported_without_ack(tmp_path):
         raise bridge.BridgeError('failed')
     with pytest.raises(bridge.BridgeError):
         bridge.run_bridge(args(tmp_path), client, deliver=fail, report=lambda event: None)
-    assert len(client.receipts) == 1
+    assert [path for path, data in client.receipts] == ['/response', '/send']
     assert client.receipts[0][1]['state'] == 'failed'
     assert client.receipts[0][1]['message_id'] == 4
 
@@ -402,3 +402,193 @@ def test_malformed_response_update_is_refused(tmp_path, change):
     with pytest.raises(bridge.BridgeError, match='invalid response update'):
         bridge.run_bridge(args(tmp_path), client,
                           deliver=lambda *unused: pytest.fail('must not deliver'), report=lambda _: None)
+
+
+class NoticeClient(FakeClient):
+    def __init__(self, replies, fail=False):
+        super().__init__(replies)
+        self.posts = []
+        self.fail = fail
+
+    def post(self, path, data, *, timeout):
+        self.posts.append((path, data, timeout))
+        if self.fail:
+            raise bridge.BridgeError('broker request failed; delivery stopped')
+        return {}
+
+
+def notices(client):
+    return [data for path, data, timeout in client.posts if path == '/send']
+
+
+def assert_one_notice(client, reason, queued, last_id):
+    sent = [(data, timeout) for path, data, timeout in client.posts if path == '/send']
+    assert len(sent) == 1
+    data, timeout = sent[0]
+    assert timeout <= 5
+    assert data == {'to': 'builder', 'from': 'architect', 'channel': 'test:chat', 'kind': 'signal',
+                    'body': f'[bridge] delivery to architect stopped: {reason}; queued {queued}; '
+                            f'last id {last_id}; start a new bridge to resume'}
+    return data['body']
+
+
+def test_stop_notice_on_message_limit(tmp_path):
+    client = NoticeClient([{'generation': 'g', 'total': 3},
+                           {'generation': 'g', 'total': 4, 'messages': [message()]}])
+    events = []
+    assert bridge.run_bridge(args(tmp_path), client, deliver=lambda *unused: None,
+                             report=events.append) == 1
+    body = assert_one_notice(client, 'message limit', 1, 4)
+    assert message()['body'] not in body
+    assert events[-1] == {'state': 'stopped', 'reason': 'message limit', 'queued': 1}
+
+
+def test_stop_notice_on_runtime_limit(tmp_path):
+    client = NoticeClient([{'generation': 'g', 'total': 3}])
+    clock = iter([10, 71])
+    events = []
+    assert bridge.run_bridge(args(tmp_path), client, clock=lambda: next(clock),
+                             report=events.append) == 0
+    assert_one_notice(client, 'runtime limit', 0, 'none')
+    assert events[-1]['reason'] == 'runtime limit'
+
+
+def test_stop_notice_on_broker_restart(tmp_path):
+    client = NoticeClient([{'generation': 'g', 'total': 3},
+                           {'generation': 'g', 'total': 4, 'messages': [message()]},
+                           {'generation': 'new', 'total': 0, 'messages': []}])
+    with pytest.raises(bridge.BridgeError, match='restarted or cleared'):
+        bridge.run_bridge(args(tmp_path, max_messages=2), client,
+                          deliver=lambda *unused: None, report=lambda _: None)
+    assert_one_notice(client, 'broker restarted or cleared', 1, 4)
+
+
+def test_stop_notice_on_interrupt(tmp_path):
+    client = NoticeClient([{'generation': 'g', 'total': 3},
+                           {'generation': 'g', 'total': 4, 'messages': [message()]}])
+    def interrupt(*unused):
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        bridge.run_bridge(args(tmp_path), client, deliver=interrupt, report=lambda _: None)
+    assert_one_notice(client, 'interrupted', 0, 'none')
+
+
+def test_stop_notice_is_one_short_line_without_message_content(tmp_path):
+    client = NoticeClient([{'generation': 'g', 'total': 3},
+                           {'generation': 'g', 'total': 4, 'messages': [message()]}])
+    def fail(*unused):
+        raise bridge.BridgeError('Codex enqueue failed\x00 or\ntimed out ' + 'x' * 500 + '; ' + 'z' * 500)
+    with pytest.raises(bridge.BridgeError):
+        bridge.run_bridge(args(tmp_path), client, deliver=fail, report=lambda _: None)
+    [notice] = notices(client)
+    body = notice['body']
+    assert body.startswith('[bridge] delivery to architect stopped: Codex enqueue failed or timed out x')
+    assert body.endswith('; queued 0; last id none; start a new bridge to resume')
+    assert len(body) < 300 and 'z' not in body
+    assert not any(ord(c) < 32 or ord(c) == 127 for c in body)
+    assert message()['body'] not in body
+
+
+@pytest.mark.parametrize('first', ['status_fails', 'argument_error'])
+def test_no_stop_notice_before_listening(tmp_path, first):
+    class Client(NoticeClient):
+        def get(self, path, *, timeout):
+            if first == 'status_fails':
+                raise bridge.BridgeError('broker request failed; delivery stopped')
+            return super().get(path, timeout=timeout)
+    client = Client([{'generation': 'g', 'total': 3}])
+    options = {} if first == 'status_fails' else {'from_now': False, 'generation': 'g'}
+    events = []
+    with pytest.raises(bridge.BridgeError):
+        bridge.run_bridge(args(tmp_path, **options), client, report=events.append)
+    assert client.posts == [] and events == []
+
+
+@pytest.mark.parametrize('case,code', [('message_limit', 0), ('restart', 1), ('interrupt', 130)])
+def test_failing_stop_notice_keeps_exit_code_and_report(tmp_path, monkeypatch, capsys, case, code):
+    token = tmp_path / 'token'
+    token.write_text('x' * 32)
+    token.chmod(0o600)
+    replies = [{'generation': 'g', 'total': 3},
+               {'generation': 'g', 'total': 4, 'messages': [message(to='astra', **{'from': 'cto'})]}]
+    if case == 'restart':
+        replies[1] = {'generation': 'new', 'total': 0, 'messages': []}
+    client = NoticeClient(replies, fail=True)
+    monkeypatch.setattr(bridge, 'BrokerClient', lambda port, token: client)
+    def run(command, **kwargs):
+        if case == 'interrupt':
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(bridge.subprocess, 'run', run)
+    result = bridge.main(['--thread', 'test thread', '--repo', str(tmp_path), '--role', 'astra',
+                          '--peer', 'cto', '--channel', 'test:chat', '--token-file', str(token),
+                          '--max-messages', '1', '--from-now'])
+    out, err = capsys.readouterr()
+    assert result == code and len(client.posts) == 1
+    assert client.posts[0][1]['to'] == 'cto' and client.posts[0][1]['from'] == 'astra'
+    last = json.loads(out.strip().splitlines()[-1]) if out.strip() else None
+    if case == 'message_limit':
+        assert last == {'state': 'stopped', 'reason': 'message limit', 'queued': 1} and err == ''
+    elif case == 'restart':
+        assert err == 'codexbridge: broker restarted or cleared; start a new bridge explicitly\n'
+    else:
+        assert last == {'state': 'stopped', 'reason': 'interrupted'} and err == ''
+
+
+@pytest.mark.skipif(importlib.util.find_spec('fcntl') is None, reason='collab_watch requires fcntl')
+@pytest.mark.parametrize('clear', [False, True])
+def test_real_broker_accepts_stop_notice_and_watcher_validates_it(tmp_path, clear):
+    spec = importlib.util.spec_from_file_location('broker_for_notice_test', Path(__file__).parents[1] / 'broker.py')
+    assert spec and spec.loader
+    broker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(broker)
+    spec = importlib.util.spec_from_file_location('collab_watch_for_notice_test',
+                                                  Path(__file__).parents[1] / 'collab_watch.py')
+    assert spec and spec.loader
+    watch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(watch)
+    store = broker.MessageStore()
+    server = broker.make_server(port=0, store=store, auth_token='x' * 32)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    listening = threading.Event()
+    errors = []
+    def report(event):
+        if event['state'] == 'listening':
+            listening.set()
+    def deliver(*unused):
+        if clear:
+            store.clear()
+    client = bridge.BrokerClient(server.server_port, 'x' * 32)
+    def run():
+        try:
+            bridge.run_bridge(args(tmp_path, max_runtime=5, max_messages=2), client,
+                              deliver=deliver, report=report)
+        except Exception as exc:
+            errors.append(exc)
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert listening.wait(2)
+        store.send(to='architect', from_actor='builder', body='private task text', kind='chat',
+                   channel='test:chat')
+        if not clear:
+            store.send(to='architect', from_actor='builder', body='second', kind='chat', channel='test:chat')
+        worker.join(8)
+        assert not worker.is_alive()
+        assert len(errors) == int(clear)
+        payload = client.get('/recv?' + bridge.urlencode({'role': 'builder', 'from': 'architect',
+                                                         'channel': 'test:chat', 'after_id': 0}), timeout=5)
+        [notice] = watch.parse_reply(json.dumps(payload), role='builder', peer='architect',
+                                     channel='test:chat', generation=payload['generation'], last_id=0)
+        expected = ('broker restarted or cleared; queued 1; last id 1' if clear
+                    else 'message limit; queued 2; last id 2')
+        assert notice['kind'] == 'signal' and notice['body'] == (
+            f'[bridge] delivery to architect stopped: {expected}; start a new bridge to resume')
+        assert 'x' * 32 not in notice['body'] and 'private task text' not in notice['body']
+        assert watch.format_event(notice).startswith('MSG id=')
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join()
+        worker.join(5)
