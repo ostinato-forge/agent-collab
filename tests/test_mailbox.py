@@ -705,8 +705,6 @@ def test_cli_refusal_is_one_line_without_traceback(tmp_path, home):
 LATER_COMMANDS = [
     ["start", "astra"],
     ["join", "--as", "astra"],
-    ["send", "--as", "cto", "--to", "astra"],
-    ["read", "--as", "astra"],
     ["wait", "--as", "cto"],
     ["status"],
     ["commit", "--as", "cto", "draft.md"],
