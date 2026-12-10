@@ -8,13 +8,41 @@ anything from it.
 
 import errno
 import os
+import re
 import secrets
 import stat
 import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 # ---------------------------------------------------------------------------
 # Constants and errors
 # ---------------------------------------------------------------------------
+
+FORMAT_VERSION = 1
+BODY_LIMIT = 8000  # bytes; set to what each agent sees uncut
+HEADER_LIMIT = 4096  # bytes, including the newline that ends the last line
+ATTACH_LIMIT = 20 * 1024 * 1024  # bytes per attachment
+ATTACH_COUNT_LIMIT = 20  # attachments per message
+SEND_LIMIT = 60  # messages from one role
+SEND_WINDOW = 3600  # seconds
+MAILBOX_SIZE_LIMIT = 500 * 1024 * 1024  # bytes
+RULES_LIMIT = 16 * 1024  # bytes
+META_LIMIT = 64 * 1024  # bytes
+MAX_ID = 999_999_999
+
+KINDS = ("request", "inform", "reply", "commit", "sign")
+HEADER_KEYS = ("from", "to", "kind", "reply-to", "time", "attach")
+RESERVED_ROLES = {"user", "human", "system", "operator", "admin", "assistant", "root"}
+
+ROLE_RE = re.compile(r"[a-z][a-z0-9-]{0,31}", re.ASCII)
+ID_RE = re.compile(r"[1-9][0-9]{0,8}", re.ASCII)
+TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", re.ASCII)
+SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}", re.ASCII)
+ATTACH_RE = re.compile(r"([0-9a-f]{64}) (" + SAFE_NAME_RE.pattern + ")", re.ASCII)
+HEADER_LINE_RE = re.compile(r"([a-z-]{1,16}): ([\x21-\x7e][\x20-\x7e]*)", re.ASCII)
+MESSAGE_NAME_RE = re.compile(r"(" + ID_RE.pattern + r")\.msg", re.ASCII)
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -212,3 +240,129 @@ def read_up_to(fd, limit):
         parts.append(chunk)
         size += len(chunk)
     return b"".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Message format
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Message:
+    """A well-formed message. The id is its file name and nothing else."""
+
+    sender: str
+    to: str
+    kind: str
+    time: str
+    body: str
+    reply_to: int | None = None
+    attach: list = field(default_factory=list)  # (sha256, stored name) pairs
+    id: int | None = field(default=None, compare=False)
+
+
+@dataclass
+class Malformed:
+    """A message file that breaks the format. It is never shown."""
+
+    reason: str
+    id: int | None = None
+
+
+def format_time(seconds):
+    return datetime.fromtimestamp(int(seconds), timezone.utc).strftime(TIME_FORMAT)
+
+
+def parse_time(text):
+    """Seconds since the epoch for a valid time header, else None."""
+    if not TIME_RE.fullmatch(text):
+        return None
+    try:
+        when = datetime.strptime(text, TIME_FORMAT)
+    except ValueError:
+        return None
+    return when.replace(tzinfo=timezone.utc).timestamp()
+
+
+def format_message(message):
+    """Build the file bytes. Refuses anything the parser would not accept."""
+    lines = [f"from: {message.sender}", f"to: {message.to}", f"kind: {message.kind}"]
+    if message.reply_to is not None:
+        lines.append(f"reply-to: {message.reply_to}")
+    lines.append(f"time: {message.time}")
+    lines += [f"attach: {sha} {name}" for sha, name in message.attach]
+    header = "".join(line + "\n" for line in lines)
+    try:
+        data = header.encode("ascii") + b"\n" + message.body.encode("utf-8")
+    except UnicodeError:
+        raise CollabError("the message header must be ASCII and the body UTF-8") from None
+    result = parse_message(data)
+    if isinstance(result, Malformed):
+        raise CollabError(f"refused to write a malformed message: {result.reason}")
+    return data
+
+
+def parse_message(data):
+    """Return a Message, or Malformed with a reason. Never raises on content."""
+    end = data.find(b"\n\n", 0, HEADER_LIMIT + 1)
+    if end < 0:
+        if len(data) > HEADER_LIMIT:
+            return Malformed(f"header is longer than {HEADER_LIMIT} bytes")
+        return Malformed("no blank line after the header")
+    raw, body = data[:end], data[end + 2:]
+    if b"\0" in raw:
+        return Malformed("NUL byte in the header")
+    if b"\r" in raw:
+        return Malformed("carriage return in the header")
+    try:
+        header = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return Malformed("header is not ASCII")
+    fields = {}
+    for line in header.split("\n"):
+        match = HEADER_LINE_RE.fullmatch(line)
+        if not match:
+            return Malformed("a header line is not 'key: value'")
+        key, value = match.groups()
+        if key not in HEADER_KEYS:
+            return Malformed(f"unknown header key '{key}'")
+        if key in fields and key != "attach":
+            return Malformed(f"repeated header key '{key}'")
+        fields.setdefault(key, []).append(value)
+    missing = [k for k in ("from", "to", "kind", "time") if k not in fields]
+    if missing:
+        return Malformed("missing header key " + ", ".join(missing))
+    one = {key: values[0] for key, values in fields.items()}
+    for key in ("from", "to"):
+        if not ROLE_RE.fullmatch(one[key]):
+            return Malformed(f"'{key}' is not a valid role name")
+    if one["kind"] not in KINDS:
+        return Malformed("'kind' is not one of " + ", ".join(KINDS))
+    reply_to = None
+    if one["kind"] == "reply":
+        if "reply-to" not in one or not ID_RE.fullmatch(one["reply-to"]):
+            return Malformed("a reply needs 'reply-to' with a message id")
+        reply_to = int(one["reply-to"])
+    elif "reply-to" in one:
+        return Malformed("'reply-to' is only allowed on a reply")
+    if parse_time(one["time"]) is None:
+        return Malformed("'time' is not a UTC time like 2026-12-10T01:02:03Z")
+    attach = []
+    for value in fields.get("attach", []):
+        match = ATTACH_RE.fullmatch(value)
+        if not match:
+            return Malformed("an 'attach' line is not '<sha256> <safe name>'")
+        attach.append(match.groups())
+    if len(attach) > ATTACH_COUNT_LIMIT:
+        return Malformed(f"more than {ATTACH_COUNT_LIMIT} 'attach' lines")
+    if len(body) > BODY_LIMIT:
+        return Malformed(f"body is longer than {BODY_LIMIT} bytes")
+    if b"\0" in body:
+        return Malformed("NUL byte in the body")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return Malformed("body is not valid UTF-8")
+    return Message(
+        one["from"], one["to"], one["kind"], one["time"], text, reply_to, attach
+    )
