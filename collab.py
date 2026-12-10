@@ -55,16 +55,16 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 NEW_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 TEMP_PREFIX = ".tmp-"
+STALE_TEMP_AGE = 30  # seconds after which a temporary name left beside a file is a dead writer's
 CHUNK = 1024 * 1024
+NOT_READY = "not ready"  # a writer is still finishing the file
+# A hard link must never follow a symbolic link. Where the system cannot
+# promise that, the tool refuses to open a mailbox.
+SAFE_LINK = os.link in os.supports_follow_symlinks
 
 
 class CollabError(Exception):
     """An expected refusal. The command prints it as one line and exits 1."""
-
-
-class LinkCountError(CollabError):
-    """A file has more than one link. A message is briefly in this state
-    while its writer removes the temporary name."""
 
 
 def current_uid():
@@ -117,21 +117,35 @@ class Closing:
 # ---------------------------------------------------------------------------
 
 
+def file_problem(info, want_folder=False):
+    """Why an opened object is unsafe to use, or None. Links are not counted."""
+    if want_folder and not stat.S_ISDIR(info.st_mode):
+        return "it is not a folder"
+    if not want_folder and not stat.S_ISREG(info.st_mode):
+        return "it is not a regular file"
+    if info.st_uid != current_uid():
+        return "it is owned by another user"
+    return None
+
+
+def open_problem(err):
+    """Why a mailbox file could not be opened, as a reason for Malformed."""
+    if err.errno == errno.ELOOP:
+        return "it is a symbolic link"
+    if isinstance(err, PermissionError):
+        return "permission denied"
+    return f"it cannot be opened: {err.strerror}"
+
+
 def check_opened(fd, path, want_folder=False):
     """Check the opened object itself: its type, its owner, its link count."""
     info = os.fstat(fd)
-    reason, error = None, CollabError
-    if want_folder and not stat.S_ISDIR(info.st_mode):
-        reason = "it is not a folder"
-    elif not want_folder and not stat.S_ISREG(info.st_mode):
-        reason = "it is not a regular file"
-    elif info.st_uid != current_uid():
-        reason = "it is owned by another user"
-    elif not want_folder and info.st_nlink != 1:
-        reason, error = f"it has {info.st_nlink} links (a hard link)", LinkCountError
+    reason = file_problem(info, want_folder)
+    if reason is None and not want_folder and info.st_nlink != 1:
+        reason = f"it has {info.st_nlink} links (a hard link)"
     if reason:
         os.close(fd)
-        raise error(f"refused {printable(path)}: {reason}")
+        raise refused(path, reason)
     return info
 
 
@@ -203,6 +217,84 @@ class Folder(Closing):
             raise storage_error(self.child(name), err) from None
         check_opened(fd, self.child(name))
         return fd
+
+    def open_settled(self, name, temps, at=None):
+        """Open a file that a writer linked into place from a temporary name
+        in the folder temps.
+
+        Returns an open fd, NOT_READY while the writer has not removed its
+        temporary name, or a reason string when the file is unsafe. Only a
+        missing file raises. A temporary name older than STALE_TEMP_AGE
+        seconds belongs to a writer that died: it is removed.
+        """
+        try:
+            fd = os.open(name, READ_FLAGS, dir_fd=self.fd)
+        except FileNotFoundError as err:
+            raise storage_error(self.child(name), err) from None
+        except OSError as err:
+            return open_problem(err)
+        info = os.fstat(fd)
+        reason = file_problem(info)
+        if reason is None and info.st_nlink == 2:
+            twin = temps.find_temp_twin(info)
+            if twin is not None:
+                twin_name, twin_info = twin
+                if (now() if at is None else at) - twin_info.st_ctime < STALE_TEMP_AGE:
+                    os.close(fd)
+                    return NOT_READY
+                temps.remove(twin_name)
+                temps.sync()
+            # Read the count again: the writer may have removed its
+            # temporary name while the folder was listed.
+            info = os.fstat(fd)
+        if reason is None and info.st_nlink != 1:
+            reason = f"it has {info.st_nlink} links (a hard link)"
+        if reason:
+            os.close(fd)
+            return reason
+        return fd
+
+    def find_temp_twin(self, info):
+        """The temporary name in this folder that is the same file as info."""
+        for name in self.names():
+            if not name.startswith(TEMP_PREFIX):
+                continue
+            try:
+                found = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if os.path.samestat(found, info):
+                return name, found
+        return None
+
+    def link_temp(self, tmp, fd, dest, name):
+        """Hard link the temporary file tmp, open as fd, to dest/name.
+
+        The link never follows a symbolic link. Returns True when dest/name
+        is now the very file behind fd, and False when the name belongs to
+        another file. When the temporary name no longer holds this file,
+        the new name is removed and the write is refused.
+        """
+        mine = os.fstat(fd)
+        try:
+            os.link(tmp, name, src_dir_fd=self.fd, dst_dir_fd=dest.fd, follow_symlinks=False)
+            made = True
+        except FileExistsError:
+            made = False  # on some network file systems a link that worked says this too
+        except OSError as err:
+            raise storage_error(dest.child(name), err) from None
+        try:
+            found = os.stat(name, dir_fd=dest.fd, follow_symlinks=False)
+        except OSError:
+            found = None
+        if found is not None and stat.S_ISREG(found.st_mode) and os.path.samestat(found, mine):
+            return True
+        if made:
+            dest.remove(name)
+            raise refused(
+                self.child(tmp), "it was replaced by another file while it was written, so nothing was stored"
+            )
+        return False
 
     def read(self, name, limit):
         """Read at most limit bytes of a checked file."""
@@ -302,6 +394,13 @@ class Malformed:
     """A message file that breaks the format. It is never shown."""
 
     reason: str
+    id: int | None = None
+
+
+@dataclass
+class NotReady:
+    """A message whose writer has not finished. Try again shortly."""
+
     id: int | None = None
 
 
@@ -470,6 +569,11 @@ class Mailbox(Closing):
 
     @classmethod
     def open(cls, path, require_open=True):
+        if not SAFE_LINK:
+            raise CollabError(
+                "this system cannot make a hard link without following a symbolic link, "
+                "so the mailbox cannot be used safely here"
+            )
         root = Folder.open(check_location(path))
         try:
             if os.fstat(root.fd).st_mode & 0o022:
@@ -493,17 +597,22 @@ class Mailbox(Closing):
         ids = [MESSAGE_NAME_RE.fullmatch(name) for name in self.msg.names()]
         return sorted(int(match.group(1)) for match in ids if match)
 
-    def load_message(self, number):
-        """A Message, or Malformed with a reason. Unsafe files are refused."""
-        name = message_name(number)
-        for attempt in range(5):
-            try:
-                data = self.msg.read(name, MESSAGE_READ_LIMIT)
-                break
-            except LinkCountError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.01)  # a writer may not have removed its temp name yet
+    def load_message(self, number, at=None):
+        """A Message, Malformed with a reason, or NotReady.
+
+        Never raises on mailbox content. Only a missing message raises.
+        """
+        opened = self.msg.open_settled(message_name(number), self.msg, at)
+        if opened is NOT_READY:
+            return NotReady(number)
+        if isinstance(opened, str):
+            return Malformed(opened, number)
+        try:
+            data = read_up_to(opened, MESSAGE_READ_LIMIT)
+        except OSError as err:
+            return Malformed(open_problem(err), number)
+        finally:
+            os.close(opened)
         result = parse_message(data)
         result.id = number
         return result
@@ -541,21 +650,15 @@ class Mailbox(Closing):
             while True:
                 if number > MAX_ID:
                     raise CollabError("the mailbox has no message ids left")
-                try:
-                    os.link(tmp, f"{number}.msg", src_dir_fd=self.msg.fd, dst_dir_fd=self.msg.fd)
+                if self.msg.link_temp(tmp, fd, self.msg, f"{number}.msg"):
                     break
-                except FileExistsError:
-                    # On some network file systems a link that worked can
-                    # still report the name as taken.
-                    if os.fstat(fd).st_nlink == 2:
-                        break
-                    number += 1
-                except OSError as err:
-                    raise storage_error(self.msg.child(f"{number}.msg"), err) from None
+                number += 1
+            self.msg.remove(tmp)
+            self.msg.sync()
+            check_single_link(fd, self.msg.child(f"{number}.msg"))
         finally:
             os.close(fd)
             self.msg.remove(tmp)
-        self.msg.sync()
         self._next_id = number + 1
         return number
 
@@ -643,46 +746,59 @@ class Mailbox(Closing):
                     yield chunk
 
             tmp, tmp_fd = self.files.write_temp(chunks())
-            os.close(tmp_fd)
         finally:
             os.close(fd)
         sha = digest.hexdigest()
-        stored = False
         try:
             try:
                 folder = self.files.make_folder(sha)
             except CollabError:
                 folder = self.files.subfolder(sha)
             with folder:
-                try:
-                    os.link(tmp, name, src_dir_fd=self.files.fd, dst_dir_fd=folder.fd)
-                    stored = True
-                except FileExistsError:
-                    pass
+                stored = self.files.link_temp(tmp, tmp_fd, folder, name)
                 folder.sync()
+                self.files.remove(tmp)
+                self.files.sync()
+                if stored:
+                    check_single_link(tmp_fd, folder.child(name))
         finally:
+            os.close(tmp_fd)
             self.files.remove(tmp)
-            self.files.sync()
         if not stored:
             self.attachment_path(sha, name)  # already stored: verify before reuse
         return sha, name
 
-    def attachment_path(self, sha, name):
+    def attachment_path(self, sha, name, at=None):
         """The stored file's path, after its content is hashed again."""
         if not re.fullmatch(r"[0-9a-f]{64}", sha, re.ASCII) or not SAFE_NAME_RE.fullmatch(name):
             raise CollabError("not a valid attachment reference")
         with self.files.subfolder(sha) as folder:
-            fd = folder.open_file(name)
+            path = folder.child(name)
+            fd = folder.open_settled(name, self.files, at)
+            if fd is NOT_READY:
+                raise CollabError(f"the attachment {printable(path)} is still being written. Try again in a moment")
+            if isinstance(fd, str):
+                raise refused(path, fd)
             digest = hashlib.sha256()
             try:
                 while chunk := os.read(fd, CHUNK):
                     digest.update(chunk)
             finally:
                 os.close(fd)
-            path = folder.child(name)
         if digest.hexdigest() != sha:
             raise refused(path, "its content does not match its sha256. It changed after it was stored")
         return path
+
+
+def check_single_link(fd, path):
+    """After the temporary name is gone, the file must have one link.
+    Another link means a process linked the temporary file elsewhere, so
+    readers would refuse the file. The writer says so instead of
+    reporting success."""
+    links = os.fstat(fd).st_nlink
+    if links != 1:
+        raise refused(path, f"it has {links} links after it was written. Another process linked "
+                      "its temporary file, so it will not be shown. A person should look at the mailbox")
 
 
 def read_meta(root):

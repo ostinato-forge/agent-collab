@@ -12,35 +12,10 @@ import pytest
 
 import collab
 from collab import CollabError, Mailbox, Malformed, Message
-from conftest import TOOL
+from conftest import TOOL, plant
 
 HERE = Path(__file__).resolve().parent
 GOOD = b"from: cto\nto: astra\nkind: inform\ntime: 2026-12-10T01:02:03Z\n\nhello\n"
-
-
-@pytest.fixture
-def home(tmp_path, monkeypatch):
-    fake = tmp_path / "home" / "user"
-    fake.mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(fake))
-    return fake
-
-
-@pytest.fixture
-def box(tmp_path, home):
-    return Path(collab.init_mailbox(tmp_path / "box", "cto", "astra"))
-
-
-@pytest.fixture
-def mailbox(box):
-    with Mailbox.open(box) as handle:
-        yield handle
-
-
-def plant(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
 
 
 def run_tool(*args, cwd=None, env=None):
@@ -215,30 +190,33 @@ def test_message_naming_a_missing_attachment_is_refused(mailbox):
 # Refusals of unsafe files -------------------------------------------------------
 
 
-def test_symbolic_link_in_msg_is_refused(mailbox, box, tmp_path):
+def malformed_reason(mailbox, number):
+    result = mailbox.load_message(number)
+    assert isinstance(result, Malformed) and result.id == number, result
+    return result.reason
+
+
+def test_symbolic_link_in_msg_is_malformed(mailbox, box, tmp_path):
     target = tmp_path / "elsewhere"
     target.write_bytes(GOOD)
     os.symlink(target, box / "msg" / "1.msg")
     assert mailbox.list_messages() == [1]
-    with pytest.raises(CollabError, match="symbolic link"):
-        mailbox.load_message(1)
+    assert "symbolic link" in malformed_reason(mailbox, 1)
 
 
-def test_message_replaced_by_symbolic_link_is_refused(mailbox, box, tmp_path):
+def test_message_replaced_by_symbolic_link_is_malformed(mailbox, box, tmp_path):
     mailbox.write_message("cto", "astra", "inform", "x")
     target = tmp_path / "elsewhere"
     target.write_bytes(GOOD)
     os.unlink(box / "msg" / "1.msg")
     os.symlink(target, box / "msg" / "1.msg")
-    with pytest.raises(CollabError, match="symbolic link"):
-        mailbox.load_message(1)
+    assert "symbolic link" in malformed_reason(mailbox, 1)
 
 
-def test_hard_link_in_msg_is_refused(mailbox, box, tmp_path):
+def test_hard_link_in_msg_is_malformed(mailbox, box, tmp_path):
     mailbox.write_message("cto", "astra", "inform", "x")
     os.link(box / "msg" / "1.msg", tmp_path / "copy")
-    with pytest.raises(CollabError, match="2 links"):
-        mailbox.load_message(1)
+    assert "2 links" in malformed_reason(mailbox, 1)
 
 
 def test_hard_link_in_files_is_refused(mailbox, tmp_path):
