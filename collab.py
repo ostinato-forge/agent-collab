@@ -1633,6 +1633,102 @@ def cmd_status(args):
         return 0
 
 
+CLAIMS_LINE = (
+    "These records are claims by the roles, not proof. Either role can run a command as the other, "
+    "rewrite an old message, or commit several drafts and reveal one."
+)
+COMMIT_BODY_RE = re.compile(r"commit ([0-9a-f]{64}) (" + SAFE_NAME_RE.pattern + ")", re.ASCII)
+SIGN_BODY_RE = re.compile(r"sign ([0-9a-f]{64}) (" + SAFE_NAME_RE.pattern + ")", re.ASCII)
+
+
+def hash_file(path):
+    """(sha256, safe name) of a person's file. It must be a regular file."""
+    fd, _ = open_source(os.path.abspath(path))
+    digest = hashlib.sha256()
+    try:
+        while chunk := os.read(fd, CHUNK):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest(), safe_attachment_name(os.path.basename(os.path.abspath(path)))
+
+
+def cmd_commit(args):
+    with Mailbox.open(args.mailbox) as mailbox:
+        mailbox.check_member(args.role)
+        to = mailbox.other_role(args.role)
+        sha, name = hash_file(args.file)
+        return deliver(mailbox, args.role, to, "commit", f"commit {sha} {name}")
+
+
+def cmd_sign(args):
+    with Mailbox.open(args.mailbox) as mailbox:
+        mailbox.check_member(args.role)
+        to = mailbox.other_role(args.role)
+        mailbox.check_send_cap(args.role)
+        sha, name = mailbox.store_attachment(args.file)
+        return deliver(mailbox, args.role, to, "sign", f"sign {sha} {name}", attach=[(sha, name)])
+
+
+def signature_records(messages):
+    """{sha256: [(id, event, message, name)]} in message id order. The
+    events are commit, reveal (the first message that attached the
+    content) and sign."""
+    records = {}
+    revealed = set()
+    for m in messages:
+        if not isinstance(m, Message):
+            continue
+        events = []
+        match = None
+        if m.kind == "commit":
+            match = COMMIT_BODY_RE.fullmatch(m.body)
+        for sha, name in m.attach:
+            if sha not in revealed:
+                revealed.add(sha)
+                events.append((sha, "reveal", name))
+        if m.kind == "commit" and match:
+            events.insert(0, (match.group(1), "commit", match.group(2)))
+        if m.kind == "sign":
+            match = SIGN_BODY_RE.fullmatch(m.body)
+            if match:
+                events.append((match.group(1), "sign", match.group(2)))
+        for sha, event, name in events:
+            records.setdefault(sha, []).append((m.id, event, m, name))
+    return records
+
+
+def describe_records(sha, events):
+    lines = [f"sha256 {sha}:"]
+    reveal = next((number for number, event, _, _ in events if event == "reveal"), None)
+    for number, event, m, name in events:
+        line = f"  {event}: message {number} by {m.sender} at {m.time}, name {name}"
+        if event == "commit" and reveal is not None and reveal < number:
+            line += ", committed after the reveal"
+        lines.append(line)
+    return lines
+
+
+def cmd_signatures(args):
+    with Mailbox.open(args.mailbox, require_open=False) as mailbox:
+        records = signature_records(mailbox.scan())
+        out = [CLAIMS_LINE]
+        if args.file is not None:
+            sha, _ = hash_file(args.file)
+            events = records.get(sha, [])
+            if events:
+                out += describe_records(sha, events)
+            if not any(event == "sign" for _, event, _, _ in events):
+                out.append(f"Nothing signed this content: sha256 {sha}")
+        elif not records:
+            out.append("No commits or signatures.")
+        else:
+            for sha, events in records.items():
+                out += describe_records(sha, events)
+        write_out("\n".join(out) + "\n")
+        return 0
+
+
 def cmd_not_built(args):
     if getattr(args, "mailbox", None) is not None:
         Mailbox.open(args.mailbox, require_open=False).close()
@@ -1678,9 +1774,15 @@ def build_parser():
     read.set_defaults(handler=cmd_read)
     later("wait", "block until mail or trouble (Claude side)", role=True)
     later("status", "show both sides").set_defaults(handler=cmd_status)
-    later("commit", "record a file's sha256", role=True).add_argument("file")
-    later("sign", "sign a stored file", role=True).add_argument("file")
-    later("signatures", "list commits and signatures").add_argument("file", nargs="?")
+    commit = later("commit", "send a file's sha256 and name, not the file", role=True)
+    commit.add_argument("file")
+    commit.set_defaults(handler=cmd_commit)
+    sign = later("sign", "store a file and sign its sha256", role=True)
+    sign.add_argument("file")
+    sign.set_defaults(handler=cmd_sign)
+    signatures = later("signatures", "list commits, reveals and signatures")
+    signatures.add_argument("file", nargs="?")
+    signatures.set_defaults(handler=cmd_signatures)
     later("end", "close the mailbox").set_defaults(handler=cmd_end)
     # The hook finds its mailbox in the private registry.
     later("hook", "run a hook", mailbox=False).add_argument("name", choices=["claude-stop"])
