@@ -78,7 +78,7 @@ def test_mailbox_without_meta_is_refused(tmp_path, home):
 
 def test_meta_not_made_by_init_is_refused(box):
     (box / "meta.json").write_text('{"format": 1}')
-    with pytest.raises(CollabError, match="not made by"):
+    with pytest.raises(CollabError, match="not a mailbox made by collab init"):
         Mailbox.open(box)
 
 
@@ -463,10 +463,141 @@ def test_planted_highest_id_is_named_in_the_error(mailbox, box):
         mailbox.write_message("cto", "astra", "inform", "x")
 
 
+# Opening checks ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["msg", "shown", "files", "roles"])
+def test_mailbox_subfolder_writable_by_group_is_refused(box, name):
+    os.chmod(box / name, 0o770)
+    with pytest.raises(CollabError, match=f"{name}: group or others"):
+        Mailbox.open(box)
+
+
+@pytest.mark.parametrize("name", ["msg", "shown", "files", "roles"])
+def test_mailbox_subfolder_that_is_a_symbolic_link_is_refused(box, tmp_path, name):
+    elsewhere = tmp_path / "elsewhere"
+    os.rename(box / name, elsewhere)
+    os.symlink(elsewhere, box / name)
+    with pytest.raises(CollabError, match=f"{name}: it is (a symbolic link|not a folder)"):
+        Mailbox.open(box)
+
+
+def test_mailbox_is_refused_where_links_cannot_avoid_following_symbolic_links(box, monkeypatch):
+    monkeypatch.setattr(collab, "SAFE_LINK", False)
+    with pytest.raises(CollabError, match="without following a symbolic link"):
+        Mailbox.open(box)
+
+
+def test_home_reached_by_a_path_that_does_not_resolve_to_it_is_refused(tmp_path, home, monkeypatch):
+    # A bind mount or a case-insensitive disk gives a second path to the
+    # home folder that resolving links cannot reveal. Model it with a link
+    # that the patched realpath leaves alone.
+    alias = tmp_path / "alias"
+    os.symlink(home, alias)
+    monkeypatch.setenv("HOME", str(alias))
+    monkeypatch.setattr(collab.os.path, "realpath", os.path.abspath)
+    with pytest.raises(CollabError, match="home folder"):
+        Mailbox.open(home)
+    with pytest.raises(CollabError, match="home folder"):
+        collab.init_mailbox(home, "cto", "astra")
+
+
+BAD_META = {
+    "deep nesting 60000": b"[" * 60000,
+    "deep nesting 4000": b"[" * 4000,
+    "1 MiB": b'{"tool": "agent-collab", "pad": "' + b"x" * (1024 * 1024) + b'"}',
+    "not UTF-8": b'{"tool": "\xff"}',
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_META))
+def test_bad_meta_json_is_a_one_line_refusal(box, home, case):
+    (box / "meta.json").write_bytes(BAD_META[case])
+    result = run_tool("status", "--mailbox", box, env=tool_env(home))
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert result.stderr.count("\n") == 1
+    assert "not a mailbox made by collab init" in result.stderr
+
+
+def hidden_source(tmp_path, home, monkeypatch, case):
+    secret = b"machine example password hunter2\n"
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    (dotfiles / "id_x").write_bytes(secret)
+    (home / ".netrc").write_bytes(secret)
+    if "ssh linked" in case:
+        os.symlink(dotfiles, home / ".ssh")
+    else:
+        (home / ".ssh").mkdir()
+        (home / ".ssh" / "id_x").write_bytes(secret)
+    base = home
+    if "linked home" in case:
+        base = tmp_path / "linkhome"
+        os.symlink(home, base)
+        monkeypatch.setenv("HOME", str(base))
+    if "resolved path" in case:
+        base = home
+    if case.startswith("netrc"):
+        return base / ".netrc"
+    return base / ".ssh" / "id_x"
+
+
+HIDDEN_CASES = [
+    "netrc",
+    "ssh key",
+    "ssh linked into another folder",
+    "netrc, linked home",
+    "ssh key, linked home",
+    "ssh linked into another folder, linked home",
+    "netrc by its resolved path, linked home",
+    "ssh key by its resolved path, ssh linked into another folder, linked home",
+]
+
+
+@pytest.mark.parametrize("case", HIDDEN_CASES)
+def test_attachment_source_that_is_or_is_under_a_hidden_home_name_is_refused(
+    mailbox, box, tmp_path, home, monkeypatch, case
+):
+    source = hidden_source(tmp_path, home, monkeypatch, case)
+    with pytest.raises(CollabError, match="hidden"):
+        mailbox.store_attachment(source)
+    assert os.listdir(box / "files") == []
+
+
+def test_attachment_source_in_a_visible_home_folder_is_stored(mailbox, home):
+    (home / "notes").mkdir()
+    (home / "notes" / ".draft.md").write_bytes(b"draft")
+    assert mailbox.store_attachment(home / "notes" / ".draft.md")[1] == "draft.md"
+
+
+# Two processes with the limits on ------------------------------------------------------
+
+
+def test_send_cap_holds_for_each_role_with_two_processes(box):
+    procs = [
+        subprocess.Popen(
+            [sys.executable, str(HERE / "write_many.py"), str(box), a, b, "61", "--limits"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for a, b in (("cto", "astra"), ("astra", "cto"))
+    ]
+    outputs = [p.communicate(timeout=120)[0].splitlines() for p in procs]
+    assert [p.returncode for p in procs] == [0, 0]
+    ids = []
+    for lines in outputs:
+        assert len(lines) == 61
+        assert all(line.startswith("sent ") for line in lines[:60]), lines
+        assert lines[60].startswith("refused") and "60 messages" in lines[60]
+        ids += [int(line.split()[1]) for line in lines[:60]]
+    assert sorted(ids) == list(range(1, 121))
+
+
 # init -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("umask", [0o000, 0o077])
+@pytest.mark.parametrize("umask", [0o000, 0o077, 0o022])
 def test_init_layout_and_modes_are_exact(tmp_path, home, umask):
     rules = tmp_path / "rules.txt"
     rules.write_text("deny-attach: */secret*\n")
@@ -582,9 +713,8 @@ LATER_COMMANDS = [
     ["sign", "--as", "cto", "draft.md"],
     ["signatures"],
     ["end"],
-    ["hook", "claude-stop"],
-    ["hooks", "show"],
 ]
+HOOK_COMMANDS = [["hook", "claude-stop"], ["hooks", "show"]]
 
 
 @pytest.mark.parametrize("command", LATER_COMMANDS, ids=lambda c: c[0])
@@ -593,6 +723,12 @@ def test_later_commands_exist_and_need_a_mailbox(box, home, command):
     assert result.returncode == 2 and "not built yet" in result.stderr
     result = run_tool(*command, env=tool_env(home))
     assert result.returncode == 2 and "--mailbox" in result.stderr
+
+
+@pytest.mark.parametrize("command", HOOK_COMMANDS, ids=lambda c: c[0])
+def test_hook_commands_need_no_mailbox(home, command):
+    result = run_tool(*command, env=tool_env(home))
+    assert result.returncode == 2 and "not built yet" in result.stderr
 
 
 def test_later_command_still_checks_the_mailbox(tmp_path, home):
@@ -615,3 +751,48 @@ def test_planted_code_is_not_imported(tmp_path, home, box):
     result = run_tool("status", "--mailbox", box, cwd=box, env=tool_env(home))
     assert result.returncode == 2 and "not built yet" in result.stderr
     assert not marker.exists()
+
+
+def test_tool_run_by_its_first_line_imports_nothing_planted(tmp_path, home):
+    marker = tmp_path / "ran"
+    planted = f"open({str(marker)!r}, 'w').close()\n"
+    on_path, work = tmp_path / "on-path", tmp_path / "work"
+    for folder in (on_path, work):
+        folder.mkdir()
+        for name in ("json.py", "re.py", "argparse.py"):
+            (folder / name).write_text(planted)
+    env = tool_env(home)
+    found = subprocess.run(
+        ["python3", "-c", "import site; print(site.getusersitepackages())"],
+        env=env, capture_output=True, text=True, check=True, timeout=60,
+    )
+    user_site = Path(found.stdout.strip())
+    user_site.mkdir(parents=True)
+    (user_site / "usercustomize.py").write_text(planted)
+    (user_site / "json.py").write_text(planted)
+    (user_site / "planted.pth").write_text(f"import os; open({str(marker)!r}, 'w').close()\n")
+    env["PYTHONPATH"] = str(on_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    first, rest = TOOL.read_text().split("\n", 1)
+    assert first == "#!/usr/bin/env -S python3 -I"
+    tool = bin_dir / "collab"
+    tool.write_text(first + "\n" + rest)
+    tool.chmod(0o755)
+
+    def run(program, folder):
+        return subprocess.run(
+            [str(program), "init", str(tmp_path / folder), "--me", "cto", "--peer", "astra"],
+            cwd=work, env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    result = run(tool, "box2")
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    # The same file with "-I" taken off its first line does run the
+    # planted code, so this test catches a first line that loses it.
+    unguarded = bin_dir / "collab-unguarded"
+    unguarded.write_text("#!/usr/bin/env python3\n" + rest)
+    unguarded.chmod(0o755)
+    run(unguarded, "box3")
+    assert marker.exists()

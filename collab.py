@@ -36,7 +36,7 @@ SEND_WINDOW = 3600  # seconds
 CAP_SCAN_IDS = 200  # the send cap looks at no more than this many of the newest ids
 MAILBOX_SIZE_LIMIT = 500 * 1024 * 1024  # bytes
 RULES_LIMIT = 16 * 1024  # bytes
-META_LIMIT = 64 * 1024  # bytes
+META_LIMIT = 4096  # bytes
 MAX_ID = 999_999_999
 
 KINDS = ("request", "inform", "reply", "commit", "sign")
@@ -76,8 +76,11 @@ def now():
     return time.time()
 
 
-def home_folder():
-    return os.path.realpath(os.path.expanduser("~"))
+def home_paths():
+    """The home folder as given and as resolved."""
+    given = os.path.abspath(os.path.expanduser("~"))
+    resolved = os.path.realpath(given)
+    return [given] if resolved == given else [given, resolved]
 
 
 def printable(text):
@@ -548,15 +551,47 @@ def check_role(role):
         raise CollabError(f"role name '{role}' is your login name")
 
 
+def check_not_home(info, path):
+    """Refuse a folder that is the home folder or one of its parents.
+
+    Compares device and inode, as os.path.samefile does, with each existing
+    folder from home up to the root, so a second path to the same folder
+    (a bind mount, a case-insensitive disk) is caught too.
+    """
+    for start in home_paths():
+        folder = start
+        while True:
+            try:
+                same = os.path.samestat(os.stat(folder), info)
+            except OSError:
+                same = False
+            if same:
+                raise refused(path, "it is the home folder or one of its parents")
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                break
+            folder = parent
+
+
 def check_location(path):
     """Refuse a mailbox path that is the home folder or one of its parents."""
     real = os.path.realpath(path)
     if printable(real) != real:
         raise refused(real, "the path holds control characters")
-    home = home_folder()
-    if real == home or home.startswith(real.rstrip("/") + "/"):
-        raise refused(real, "it is the home folder or one of its parents")
+    try:
+        info = os.stat(real)
+    except OSError:
+        return real  # not made yet, so it is not home or a parent of it
+    check_not_home(info, real)
     return real
+
+
+def check_private(folder):
+    """A mailbox folder must not be writable by group or others."""
+    if os.fstat(folder.fd).st_mode & 0o022:
+        folder.close()
+        raise refused(folder.path, "group or others can write it")
+    return folder
 
 
 def safe_attachment_name(name):
@@ -574,15 +609,12 @@ def message_name(number):
 class Mailbox(Closing):
     """An open, checked mailbox. Use Mailbox.open(path)."""
 
-    def __init__(self, root, meta):
+    def __init__(self, root, meta, folders):
         self.root = root
         self.path = root.path
         self.meta = meta
         self.roles = {role: info["agent"] for role, info in meta["roles"].items()}
-        self.msg = root.subfolder("msg")
-        self.shown = root.subfolder("shown")
-        self.files = root.subfolder("files")
-        self.roles_folder = root.subfolder("roles")
+        self.msg, self.shown, self.files, self.roles_folder = folders
         self._next_id = None
 
     @classmethod
@@ -592,16 +624,19 @@ class Mailbox(Closing):
                 "this system cannot make a hard link without following a symbolic link, "
                 "so the mailbox cannot be used safely here"
             )
-        root = Folder.open(check_location(path))
+        root = check_private(Folder.open(check_location(path)))
+        folders = []
         try:
-            if os.fstat(root.fd).st_mode & 0o022:
-                raise refused(root.path, "group or others can write it")
+            check_not_home(os.fstat(root.fd), root.path)
             meta = read_meta(root)
             if require_open and meta["closed"]:
                 raise CollabError(f"the mailbox {root.path} is closed")
-            return cls(root, meta)
+            for name in ("msg", "shown", "files", "roles"):
+                folders.append(check_private(root.subfolder(name)))
+            return cls(root, meta, folders)
         except BaseException:
-            root.close()
+            for folder in folders + [root]:
+                folder.close()
             raise
 
     def close(self):
@@ -745,13 +780,24 @@ class Mailbox(Closing):
         return [line[len(prefix):].strip() for line in text.splitlines() if line.startswith(prefix)]
 
     def check_source(self, source):
-        """Refuse sources under hidden home folders or matching the rules."""
-        home, patterns = home_folder(), self.deny_patterns()
-        for path in {source, os.path.realpath(source)}:
-            if path.startswith(home + "/"):
-                parts = path[len(home) + 1:].split("/")
-                if len(parts) >= 2 and parts[0].startswith("."):
-                    raise refused(source, f"it is under the hidden folder ~/{parts[0]}")
+        """Refuse a source that is, or is under, a hidden file or folder
+        directly in the home folder, or that matches the rules.
+
+        The home path and the source path are each checked as given and as
+        resolved, so links on either side do not hide the name.
+        """
+        paths = {source, os.path.realpath(source)}
+        for home in home_paths():
+            prefix = home.rstrip("/") + "/"
+            for path in paths:
+                if not path.startswith(prefix):
+                    continue
+                parts = path[len(prefix):].split("/")
+                if parts[0].startswith("."):
+                    where = "is the hidden file" if len(parts) == 1 else "is under the hidden folder"
+                    raise refused(source, f"it {where} ~/{parts[0]}")
+        patterns = self.deny_patterns()
+        for path in paths:
             for pattern in patterns:
                 if fnmatch.fnmatch(path, pattern):
                     raise refused(source, f"it matches the rules pattern '{pattern}'")
@@ -841,17 +887,23 @@ def check_single_link(fd, path):
 
 
 def read_meta(root):
+    def not_ours(detail):
+        return refused(root.path, f"it is not a mailbox made by collab init: {detail}")
+
     if "meta.json" not in root.names():
-        raise refused(root.path, "it has no meta.json made by collab init")
+        raise not_ours("it has no meta.json")
+    data = root.read("meta.json", META_LIMIT + 1)
+    if len(data) > META_LIMIT:
+        raise not_ours(f"its meta.json is larger than {META_LIMIT} bytes")
     try:
-        meta = json.loads(root.read("meta.json", META_LIMIT).decode("utf-8"))
-    except ValueError:
-        raise refused(root.path, "its meta.json is not valid") from None
+        meta = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError, MemoryError):
+        raise not_ours("its meta.json is not valid JSON") from None
     if not isinstance(meta, dict) or meta.get("tool") != "agent-collab":
-        raise refused(root.path, "its meta.json was not made by collab init")
+        raise not_ours("its meta.json does not name the tool")
     version = meta.get("format")
     if not isinstance(version, int) or isinstance(version, bool):
-        raise refused(root.path, "its meta.json has no format version")
+        raise not_ours("its meta.json has no format version")
     if version > FORMAT_VERSION:
         raise CollabError(
             f"the mailbox uses format {version} and this tool reads format "
@@ -869,7 +921,7 @@ def read_meta(root):
         for role, info in roles.items()
     )
     if not valid or not isinstance(meta.get("closed"), bool):
-        raise refused(root.path, "its meta.json is not valid")
+        raise not_ours("its meta.json is not valid")
     return meta
 
 
@@ -957,7 +1009,8 @@ def cmd_init(args):
 
 
 def cmd_not_built(args):
-    Mailbox.open(args.mailbox, require_open=False).close()
+    if getattr(args, "mailbox", None) is not None:
+        Mailbox.open(args.mailbox, require_open=False).close()
     print(f"collab {args.command}: not built yet", file=sys.stderr)
     return 2
 
@@ -975,9 +1028,10 @@ def build_parser():
     init.add_argument("--peer-agent", default="codex")
     init.set_defaults(handler=cmd_init)
 
-    def later(name, text, role=False):
+    def later(name, text, role=False, mailbox=True):
         command = sub.add_parser(name, help=text)
-        command.add_argument("--mailbox", required=True)
+        if mailbox:
+            command.add_argument("--mailbox", required=True)
         if role:
             command.add_argument("--as", dest="role", required=True)
         command.set_defaults(handler=cmd_not_built)
@@ -1000,8 +1054,9 @@ def build_parser():
     later("sign", "sign a stored file", role=True).add_argument("file")
     later("signatures", "list commits and signatures").add_argument("file", nargs="?")
     later("end", "close the mailbox")
-    later("hook", "run a hook").add_argument("name", choices=["claude-stop"])
-    later("hooks", "show the hook settings").add_argument("action", choices=["show"])
+    # The hook finds its mailbox in the private registry.
+    later("hook", "run a hook", mailbox=False).add_argument("name", choices=["claude-stop"])
+    later("hooks", "show the hook settings", mailbox=False).add_argument("action", choices=["show"])
     return parser
 
 

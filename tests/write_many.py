@@ -1,9 +1,10 @@
-"""Write many messages into one mailbox. Used by the two-writer test.
+"""Write many messages into one mailbox. Used by the two-process tests.
 
-Usage: write_many.py MAILBOX SENDER RECIPIENT COUNT
+Usage: write_many.py MAILBOX SENDER RECIPIENT COUNT [--limits]
 
-The send cap and size limit are switched off here: this script tests id
-assignment under two writers, not the limits.
+Without --limits the send cap and size limit are switched off: the run
+then tests id assignment under two writers, not the limits. With
+--limits it prints one line per message: "sent ID" or "refused REASON".
 """
 
 import sys
@@ -16,10 +17,20 @@ import collab  # noqa: E402
 
 def main():
     path, sender, recipient, count = sys.argv[1:5]
-    collab.Mailbox.check_limits = lambda self, sender, extra=0: None
+    limits = "--limits" in sys.argv[5:]
+    if not limits:
+        collab.Mailbox.check_limits = lambda self, sender, extra=0: None
     with collab.Mailbox.open(path) as mailbox:
         for number in range(int(count)):
-            mailbox.write_message(sender, recipient, "inform", f"{sender} {number}\n")
+            try:
+                sent = mailbox.write_message(sender, recipient, "inform", f"{sender} {number}\n")
+            except collab.CollabError as err:
+                if not limits:
+                    raise
+                print(f"refused {err}", flush=True)
+                continue
+            if limits:
+                print(f"sent {sent}", flush=True)
 
 
 if __name__ == "__main__":
