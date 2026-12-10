@@ -705,7 +705,6 @@ def test_cli_refusal_is_one_line_without_traceback(tmp_path, home):
 LATER_COMMANDS = [
     ["start", "astra"],
     ["wait", "--as", "cto"],
-    ["status"],
     ["commit", "--as", "cto", "draft.md"],
     ["sign", "--as", "cto", "draft.md"],
     ["signatures"],
@@ -745,7 +744,7 @@ def test_planted_code_is_not_imported(tmp_path, home, box):
     result = run_tool("init", tmp_path / "box2", "--me", "cto", "--peer", "astra", cwd=work, env=tool_env(home))
     assert result.returncode == 0, result.stderr
     result = run_tool("status", "--mailbox", box, cwd=box, env=tool_env(home))
-    assert result.returncode == 2 and "not built yet" in result.stderr
+    assert result.returncode == 0 and "state: open" in result.stdout, result.stderr
     assert not marker.exists()
 
 

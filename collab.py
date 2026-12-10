@@ -759,10 +759,16 @@ class Mailbox(Closing):
         self.check_send_cap(sender)
 
     def check_size(self, extra):
+        if self.total_size() + extra > MAILBOX_SIZE_LIMIT:
+            raise CollabError(
+                f"refused: the mailbox would pass its size limit of {MAILBOX_SIZE_LIMIT} bytes"
+            )
+
+    def total_size(self):
         """Add up the known layout only: the mailbox folder, msg/, shown/,
         files/<sha>/<name> and roles/<role>/. Unknown folders count as
         entries; nothing below them is read."""
-        total = extra
+        total = 0
         for folder in (self.root, self.msg, self.shown, self.files, self.roles_folder):
             total += sum(info.st_size for _, info in folder.entries())
         for parent in (self.files, self.roles_folder):
@@ -774,10 +780,7 @@ class Mailbox(Closing):
                         total += sum(entry.st_size for _, entry in sub.entries())
                 except CollabError:
                     continue
-        if total > MAILBOX_SIZE_LIMIT:
-            raise CollabError(
-                f"refused: the mailbox would pass its size limit of {MAILBOX_SIZE_LIMIT} bytes"
-            )
+        return total
 
     def check_send_cap(self, sender):
         """Count the sender's well-formed messages from the last hour."""
@@ -1533,6 +1536,103 @@ def cmd_end(args):
         return 0
 
 
+ROLE_FILE_LIMIT = 64 * 1024  # bytes read from join.json or state.json
+TROUBLE_SHOWN = 500  # characters of a trouble value that status prints
+
+
+def read_role_json(folder, name):
+    """(value, problem) for roles/<role>/<name>. Never raises on content."""
+    try:
+        if name not in folder.names():
+            return None, None
+        data = folder.read(name, ROLE_FILE_LIMIT + 1)
+    except (CollabError, OSError) as err:
+        return None, f"{name} cannot be read: {err}"
+    if len(data) > ROLE_FILE_LIMIT:
+        return None, f"{name} is larger than {ROLE_FILE_LIMIT} bytes"
+    try:
+        return json.loads(data.decode("utf-8")), None
+    except (ValueError, RecursionError, MemoryError):
+        return None, f"{name} is not valid JSON"
+
+
+def describe_value(value):
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except (ValueError, TypeError, RecursionError):
+            text = "(too deeply nested to show)"
+    if len(text) > TROUBLE_SHOWN:
+        text = text[:TROUBLE_SHOWN] + "..."
+    return printable(text)
+
+
+def role_status(mailbox, role, unread_count):
+    """The status lines for one role."""
+    agent = mailbox.roles[role]
+    extra = []
+    try:
+        folder = mailbox.role_folder(role)
+    except CollabError as err:
+        return [f"{role}: agent {agent}, {printable(err)}"]
+    with folder:
+        record, problem = read_role_json(folder, "join.json")
+        if problem:
+            joined = f"joined, but {problem}"
+        elif record is None:
+            joined = "not joined"
+        elif isinstance(record, dict) and isinstance(record.get("time"), str) and parse_time(record["time"]):
+            joined = f"joined at {record['time']}"
+        else:
+            joined = "joined, but join.json has no valid time"
+        state, problem = read_role_json(folder, "state.json")
+        if problem:
+            extra.append(f"{role} state: {problem}")
+        elif isinstance(state, dict) and "trouble" in state:
+            extra.append(f"{role} trouble: {describe_value(state['trouble'])}")
+    try:
+        listening = "listening" if mailbox.listening(role) else "not listening"
+    except (CollabError, OSError) as err:
+        listening = f"listening unknown ({printable(err)})"
+    return [f"{role}: agent {agent}, {joined}, {listening}, {unread_count} unread"] + extra
+
+
+def cmd_status(args):
+    with Mailbox.open(args.mailbox, require_open=False) as mailbox:
+        messages = mailbox.scan()
+        shown = mailbox.shown_names()
+        out = [
+            f"mailbox {printable(mailbox.path)}",
+            "state: " + ("closed" if mailbox.meta["closed"] else "open"),
+            f"format: {mailbox.meta['format']}",
+            f"size: {mailbox.total_size()} bytes",
+        ]
+        for role in sorted(mailbox.roles):
+            unread = sum(
+                1 for m in messages
+                if isinstance(m, Message) and m.to == role and f"{m.id}.{role}" not in shown
+            )
+            out += role_status(mailbox, role, unread)
+        requests = open_requests(messages)
+        if not requests:
+            out.append("open requests: none")
+        for m in requests:
+            age = max(0, int((now() - parse_time(m.time)) // 60))
+            out.append(f"open request {m.id}: from {m.sender} to {m.to}, {age} minutes old: {printable(subject(m))}")
+        bad = [m for m in messages if not isinstance(m, Message)]
+        if not any(isinstance(m, Malformed) for m in bad):
+            out.append("malformed files: none")
+        for m in bad:
+            if isinstance(m, Malformed):
+                out.append(f"malformed {m.id}: {printable(m.reason)}")
+            else:
+                out.append(f"not ready {m.id}: still being written")
+        write_out("\n".join(out) + "\n")
+        return 0
+
+
 def cmd_not_built(args):
     if getattr(args, "mailbox", None) is not None:
         Mailbox.open(args.mailbox, require_open=False).close()
@@ -1577,7 +1677,7 @@ def build_parser():
     read.add_argument("number", nargs="?")
     read.set_defaults(handler=cmd_read)
     later("wait", "block until mail or trouble (Claude side)", role=True)
-    later("status", "show both sides")
+    later("status", "show both sides").set_defaults(handler=cmd_status)
     later("commit", "record a file's sha256", role=True).add_argument("file")
     later("sign", "sign a stored file", role=True).add_argument("file")
     later("signatures", "list commits and signatures").add_argument("file", nargs="?")
