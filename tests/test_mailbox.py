@@ -704,13 +704,11 @@ def test_cli_refusal_is_one_line_without_traceback(tmp_path, home):
 
 LATER_COMMANDS = [
     ["start", "astra"],
-    ["join", "--as", "astra"],
     ["wait", "--as", "cto"],
     ["status"],
     ["commit", "--as", "cto", "draft.md"],
     ["sign", "--as", "cto", "draft.md"],
     ["signatures"],
-    ["end"],
 ]
 HOOK_COMMANDS = [["hook", "claude-stop"], ["hooks", "show"]]
 
