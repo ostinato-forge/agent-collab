@@ -6,12 +6,19 @@ sha256. The mailbox holds data only; this tool never imports or runs
 anything from it.
 """
 
+import argparse
 import errno
+import fnmatch
+import hashlib
+import json
 import os
+import pwd
 import re
 import secrets
+import shlex
 import stat
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -55,8 +62,21 @@ class CollabError(Exception):
     """An expected refusal. The command prints it as one line and exits 1."""
 
 
+class LinkCountError(CollabError):
+    """A file has more than one link. A message is briefly in this state
+    while its writer removes the temporary name."""
+
+
 def current_uid():
     return os.geteuid()
+
+
+def now():
+    return time.time()
+
+
+def home_folder():
+    return os.path.realpath(os.path.expanduser("~"))
 
 
 def printable(text):
@@ -73,14 +93,23 @@ def storage_error(path, err):
             "or SELinux labels that differ between containers"
         )
     if err.errno == errno.ELOOP:
-        return CollabError(f"refused {path}: it is a symbolic link")
+        return refused(path, "it is a symbolic link")
     if err.errno == errno.ENOTDIR:
-        return CollabError(f"refused {path}: it is not a folder")
-    if err.errno == errno.ENOENT:
-        return CollabError(f"{path} does not exist")
-    if err.errno == errno.EEXIST:
-        return CollabError(f"{path} already exists")
-    return CollabError(f"{path}: {err.strerror}")
+        return refused(path, "it is not a folder")
+    states = {errno.ENOENT: "does not exist", errno.EEXIST: "already exists"}
+    return CollabError(f"{path} {states.get(err.errno, 'failed: ' + str(err.strerror))}")
+
+
+def refused(path, reason):
+    return CollabError(f"refused {printable(path)}: {printable(reason)}")
+
+
+class Closing:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +120,7 @@ def storage_error(path, err):
 def check_opened(fd, path, want_folder=False):
     """Check the opened object itself: its type, its owner, its link count."""
     info = os.fstat(fd)
-    reason = None
+    reason, error = None, CollabError
     if want_folder and not stat.S_ISDIR(info.st_mode):
         reason = "it is not a folder"
     elif not want_folder and not stat.S_ISREG(info.st_mode):
@@ -99,14 +128,14 @@ def check_opened(fd, path, want_folder=False):
     elif info.st_uid != current_uid():
         reason = "it is owned by another user"
     elif not want_folder and info.st_nlink != 1:
-        reason = f"it has {info.st_nlink} links (a hard link)"
+        reason, error = f"it has {info.st_nlink} links (a hard link)", LinkCountError
     if reason:
         os.close(fd)
-        raise CollabError(f"refused {printable(path)}: {reason}")
+        raise error(f"refused {printable(path)}: {reason}")
     return info
 
 
-class Folder:
+class Folder(Closing):
     """An open folder handle. Every file is opened relative to it."""
 
     def __init__(self, fd, path):
@@ -122,12 +151,6 @@ class Folder:
             raise storage_error(path, err) from None
         check_opened(fd, path, want_folder=True)
         return cls(fd, path)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
 
     def close(self):
         if self.fd >= 0:
@@ -229,6 +252,19 @@ class Folder:
             os.unlink(name, dir_fd=self.fd)
         except FileNotFoundError:
             pass
+
+
+def open_source(path, follow=False):
+    """Open a person's file for reading. It must be a regular file."""
+    try:
+        fd = os.open(path, READ_FLAGS & ~(os.O_NOFOLLOW if follow else 0))
+    except OSError as err:
+        raise storage_error(path, err) from None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        raise refused(path, "it is not a regular file")
+    return fd, info
 
 
 def read_up_to(fd, limit):
@@ -366,3 +402,464 @@ def parse_message(data):
     return Message(
         one["from"], one["to"], one["kind"], one["time"], text, reply_to, attach
     )
+
+
+# ---------------------------------------------------------------------------
+# Mailbox
+# ---------------------------------------------------------------------------
+
+MESSAGE_READ_LIMIT = HEADER_LIMIT + 1 + BODY_LIMIT + 1  # one byte past valid
+CLOCK_SLACK = 600  # seconds a writer's time stamp may lag its id
+
+
+def login_names():
+    names = {os.environ.get(var, "") for var in ("USER", "LOGNAME")}
+    try:
+        names.add(pwd.getpwuid(os.getuid()).pw_name)
+    except KeyError:
+        pass
+    return {name.lower() for name in names if name}
+
+
+def check_role(role):
+    if not ROLE_RE.fullmatch(role):
+        raise CollabError(
+            f"bad role name '{printable(role)}': use a lowercase letter, then up "
+            "to 31 lowercase letters, digits or dashes"
+        )
+    if role in RESERVED_ROLES:
+        raise CollabError(f"role name '{role}' reads like a person or the system")
+    if role in login_names():
+        raise CollabError(f"role name '{role}' is your login name")
+
+
+def check_location(path):
+    """Refuse a mailbox path that is the home folder or one of its parents."""
+    real = os.path.realpath(path)
+    if printable(real) != real:
+        raise refused(real, "the path holds control characters")
+    home = home_folder()
+    if real == home or home.startswith(real.rstrip("/") + "/"):
+        raise refused(real, "it is the home folder or one of its parents")
+    return real
+
+
+def safe_attachment_name(name):
+    """Keep [A-Za-z0-9._-], no leading dot or dash, at most 100 characters."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name).lstrip(".-")[:100]
+    return name or "file"
+
+
+def message_name(number):
+    if not isinstance(number, int) or not ID_RE.fullmatch(str(number)):
+        raise CollabError(f"'{printable(number)}' is not a message id")
+    return f"{number}.msg"
+
+
+class Mailbox(Closing):
+    """An open, checked mailbox. Use Mailbox.open(path)."""
+
+    def __init__(self, root, meta):
+        self.root = root
+        self.path = root.path
+        self.meta = meta
+        self.roles = {role: info["agent"] for role, info in meta["roles"].items()}
+        self.msg = root.subfolder("msg")
+        self.files = root.subfolder("files")
+        self._next_id = None
+
+    @classmethod
+    def open(cls, path, require_open=True):
+        root = Folder.open(check_location(path))
+        try:
+            if os.fstat(root.fd).st_mode & 0o022:
+                raise refused(root.path, "group or others can write it")
+            meta = read_meta(root)
+            if require_open and meta["closed"]:
+                raise CollabError(f"the mailbox {root.path} is closed")
+            return cls(root, meta)
+        except BaseException:
+            root.close()
+            raise
+
+    def close(self):
+        for folder in (self.msg, self.files, self.root):
+            folder.close()
+
+    # Messages
+
+    def list_messages(self):
+        """Message ids in numeric order. Other names are ignored."""
+        ids = [MESSAGE_NAME_RE.fullmatch(name) for name in self.msg.names()]
+        return sorted(int(match.group(1)) for match in ids if match)
+
+    def load_message(self, number):
+        """A Message, or Malformed with a reason. Unsafe files are refused."""
+        name = message_name(number)
+        for attempt in range(5):
+            try:
+                data = self.msg.read(name, MESSAGE_READ_LIMIT)
+                break
+            except LinkCountError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01)  # a writer may not have removed its temp name yet
+        result = parse_message(data)
+        result.id = number
+        return result
+
+    def write_message(self, sender, to, kind, body, reply_to=None, attach=()):
+        """Write a new message and return its id."""
+        for role in (sender, to):
+            if role not in self.roles:
+                raise CollabError(f"'{printable(role)}' is not a role in this mailbox")
+        try:
+            if isinstance(body, bytes):
+                body = body.decode("utf-8")
+            size = len(body.encode("utf-8"))
+        except UnicodeError:
+            raise CollabError("the message body is not valid UTF-8") from None
+        if size > BODY_LIMIT:
+            raise CollabError(
+                f"the message body is {size} bytes and the limit is {BODY_LIMIT}. "
+                "Put longer content in a file and attach it"
+            )
+        for sha, name in attach:
+            self.attachment_path(sha, name)
+        message = Message(sender, to, kind, format_time(now()), body, reply_to, list(attach))
+        data = format_message(message)
+        self.check_limits(sender, len(data))
+        return self._link_message(data)
+
+    def _link_message(self, data):
+        """Give the message the next free id by linking it into place."""
+        tmp, fd = self.msg.write_temp([data])
+        try:
+            if self._next_id is None:
+                self._next_id = max(self.list_messages(), default=0) + 1
+            number = self._next_id
+            while True:
+                if number > MAX_ID:
+                    raise CollabError("the mailbox has no message ids left")
+                try:
+                    os.link(tmp, f"{number}.msg", src_dir_fd=self.msg.fd, dst_dir_fd=self.msg.fd)
+                    break
+                except FileExistsError:
+                    # On some network file systems a link that worked can
+                    # still report the name as taken.
+                    if os.fstat(fd).st_nlink == 2:
+                        break
+                    number += 1
+                except OSError as err:
+                    raise storage_error(self.msg.child(f"{number}.msg"), err) from None
+        finally:
+            os.close(fd)
+            self.msg.remove(tmp)
+        self.msg.sync()
+        self._next_id = number + 1
+        return number
+
+    # Limits
+
+    def check_limits(self, sender, extra=0):
+        self.check_size(extra)
+        self.check_send_cap(sender)
+
+    def check_size(self, extra):
+        total = extra
+        for folder, _, names in os.walk(self.path):
+            for name in names:
+                try:
+                    total += os.lstat(os.path.join(folder, name)).st_size
+                except OSError:
+                    pass
+        if total > MAILBOX_SIZE_LIMIT:
+            raise CollabError(
+                f"refused: the mailbox would pass its size limit of {MAILBOX_SIZE_LIMIT} bytes"
+            )
+
+    def check_send_cap(self, sender):
+        """Count the sender's well-formed messages from the last hour."""
+        cutoff = now() - SEND_WINDOW
+        count = 0
+        for number in reversed(self.list_messages()):
+            try:
+                message = self.load_message(number)
+            except CollabError:
+                continue
+            if isinstance(message, Malformed):
+                continue
+            when = parse_time(message.time)
+            if when < cutoff - CLOCK_SLACK:
+                break
+            if message.sender == sender and when >= cutoff:
+                count += 1
+                if count >= SEND_LIMIT:
+                    raise CollabError(
+                        f"refused: {sender} has sent {SEND_LIMIT} messages in the last hour, "
+                        "the limit. Ask the person to look at why so many are being sent"
+                    )
+
+    # Attachments
+
+    def deny_patterns(self):
+        if "rules.txt" not in self.root.names():
+            return []
+        text = self.root.read("rules.txt", RULES_LIMIT).decode("utf-8", "replace")
+        prefix = "deny-attach: "
+        return [line[len(prefix):].strip() for line in text.splitlines() if line.startswith(prefix)]
+
+    def check_source(self, source):
+        """Refuse sources under hidden home folders or matching the rules."""
+        home, patterns = home_folder(), self.deny_patterns()
+        for path in {source, os.path.realpath(source)}:
+            if path.startswith(home + "/"):
+                parts = path[len(home) + 1:].split("/")
+                if len(parts) >= 2 and parts[0].startswith("."):
+                    raise refused(source, f"it is under the hidden folder ~/{parts[0]}")
+            for pattern in patterns:
+                if fnmatch.fnmatch(path, pattern):
+                    raise refused(source, f"it matches the rules pattern '{pattern}'")
+
+    def store_attachment(self, source, name=None):
+        """Copy a file into files/<sha256>/<name>. Returns (sha256, name)."""
+        source = os.path.abspath(source)
+        name = safe_attachment_name(os.path.basename(source) if name is None else name)
+        self.check_source(source)
+        fd, info = open_source(source)
+        try:
+            if info.st_size > ATTACH_LIMIT:
+                raise refused(source, f"it is {info.st_size} bytes and the limit is {ATTACH_LIMIT}")
+            self.check_size(info.st_size)
+            digest = hashlib.sha256()
+
+            def chunks():
+                total = 0
+                while chunk := os.read(fd, CHUNK):
+                    total += len(chunk)
+                    if total > ATTACH_LIMIT:
+                        raise refused(source, "it grew past the size limit")
+                    digest.update(chunk)
+                    yield chunk
+
+            tmp, tmp_fd = self.files.write_temp(chunks())
+            os.close(tmp_fd)
+        finally:
+            os.close(fd)
+        sha = digest.hexdigest()
+        stored = False
+        try:
+            try:
+                folder = self.files.make_folder(sha)
+            except CollabError:
+                folder = self.files.subfolder(sha)
+            with folder:
+                try:
+                    os.link(tmp, name, src_dir_fd=self.files.fd, dst_dir_fd=folder.fd)
+                    stored = True
+                except FileExistsError:
+                    pass
+                folder.sync()
+        finally:
+            self.files.remove(tmp)
+            self.files.sync()
+        if not stored:
+            self.attachment_path(sha, name)  # already stored: verify before reuse
+        return sha, name
+
+    def attachment_path(self, sha, name):
+        """The stored file's path, after its content is hashed again."""
+        if not re.fullmatch(r"[0-9a-f]{64}", sha, re.ASCII) or not SAFE_NAME_RE.fullmatch(name):
+            raise CollabError("not a valid attachment reference")
+        with self.files.subfolder(sha) as folder:
+            fd = folder.open_file(name)
+            digest = hashlib.sha256()
+            try:
+                while chunk := os.read(fd, CHUNK):
+                    digest.update(chunk)
+            finally:
+                os.close(fd)
+            path = folder.child(name)
+        if digest.hexdigest() != sha:
+            raise refused(path, "its content does not match its sha256. It changed after it was stored")
+        return path
+
+
+def read_meta(root):
+    if "meta.json" not in root.names():
+        raise refused(root.path, "it has no meta.json made by collab init")
+    try:
+        meta = json.loads(root.read("meta.json", META_LIMIT).decode("utf-8"))
+    except ValueError:
+        raise refused(root.path, "its meta.json is not valid") from None
+    if not isinstance(meta, dict) or meta.get("tool") != "agent-collab":
+        raise refused(root.path, "its meta.json was not made by collab init")
+    version = meta.get("format")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise refused(root.path, "its meta.json has no format version")
+    if version > FORMAT_VERSION:
+        raise CollabError(
+            f"the mailbox uses format {version} and this tool reads format "
+            f"{FORMAT_VERSION}. Update the collab tool on this side"
+        )
+    if version < FORMAT_VERSION:
+        raise CollabError(
+            f"the mailbox uses format {version} and this tool reads format "
+            f"{FORMAT_VERSION}. Update the collab tool on the other side, or make a new mailbox"
+        )
+    roles = meta.get("roles")
+    valid = isinstance(roles, dict) and roles and all(
+        isinstance(role, str) and ROLE_RE.fullmatch(role)
+        and isinstance(info, dict) and isinstance(info.get("agent"), str)
+        for role, info in roles.items()
+    )
+    if not valid or not isinstance(meta.get("closed"), bool):
+        raise refused(root.path, "its meta.json is not valid")
+    return meta
+
+
+def read_rules_source(path):
+    fd, _ = open_source(path, follow=True)
+    try:
+        data = read_up_to(fd, RULES_LIMIT + 1)
+    finally:
+        os.close(fd)
+    reason = None
+    if len(data) > RULES_LIMIT:
+        reason = f"a rules file may hold at most {RULES_LIMIT} bytes"
+    elif b"\0" in data:
+        reason = "the rules file holds a NUL byte"
+    else:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            reason = "the rules file is not UTF-8 text"
+    if reason:
+        raise refused(path, reason)
+    return data
+
+
+def init_mailbox(path, me, peer, rules=None, me_agent="claude", peer_agent="codex"):
+    """Make a new mailbox and return its absolute path."""
+    check_role(me)
+    check_role(peer)
+    if me == peer:
+        raise CollabError("the two roles must have different names")
+    for kind in (me_agent, peer_agent):
+        if not ROLE_RE.fullmatch(kind):
+            raise CollabError(f"bad agent kind '{printable(kind)}'")
+    rules_data = read_rules_source(rules) if rules is not None else None
+    real = check_location(path)
+    parent, base = os.path.split(real)
+    try:
+        os.makedirs(parent, 0o700, exist_ok=True)
+        up = Folder(os.open(parent, DIR_FLAGS), parent)
+    except OSError as err:
+        raise storage_error(parent, err) from None
+    with up:
+        if base in up.names():
+            root = up.subfolder(base)
+            if root.names():
+                root.close()
+                raise refused(real, "the folder is not empty")
+            os.fchmod(root.fd, 0o700)
+        else:
+            root = up.make_folder(base)
+    with root:
+        root.write(".gitignore", b"*\n")
+        if rules_data is not None:
+            root.write("rules.txt", rules_data)
+        for name in ("msg", "shown", "files"):
+            root.make_folder(name).close()
+        with root.make_folder("roles") as roles:
+            for role in (me, peer):
+                roles.make_folder(role).close()
+        meta = {
+            "tool": "agent-collab",
+            "format": FORMAT_VERSION,
+            "roles": {me: {"agent": me_agent}, peer: {"agent": peer_agent}},
+            "closed": False,
+            "created": format_time(now()),
+        }
+        root.write("meta.json", json.dumps(meta, indent=2, sort_keys=True).encode() + b"\n")
+    return real
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_init(args):
+    real = init_mailbox(
+        args.dir, args.me, args.peer, args.rules, args.me_agent, args.peer_agent
+    )
+    print(f"Mailbox ready: {real}")
+    print("Run this line in the peer's terminal:")
+    print(f"collab start {args.peer} --mailbox {shlex.quote(real)}")
+    print("The path may differ inside another container. Use the path where the mailbox is mounted there.")
+    return 0
+
+
+def cmd_not_built(args):
+    Mailbox.open(args.mailbox, require_open=False).close()
+    print(f"collab {args.command}: not built yet", file=sys.stderr)
+    return 2
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="collab", description="Two agents, one mailbox folder.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init = sub.add_parser("init", help="make a mailbox")
+    init.add_argument("dir")
+    init.add_argument("--me", required=True)
+    init.add_argument("--peer", required=True)
+    init.add_argument("--rules")
+    init.add_argument("--me-agent", default="claude")
+    init.add_argument("--peer-agent", default="codex")
+    init.set_defaults(handler=cmd_init)
+
+    def later(name, text, role=False):
+        command = sub.add_parser(name, help=text)
+        command.add_argument("--mailbox", required=True)
+        if role:
+            command.add_argument("--as", dest="role", required=True)
+        command.set_defaults(handler=cmd_not_built)
+        return command
+
+    start = later("start", "run the supervisor for a role (Codex side)")
+    start.add_argument("role")
+    start.add_argument("--new", action="store_true")
+    later("join", "an agent's first step", role=True)
+    send = later("send", "send a message", role=True)
+    send.add_argument("--to", required=True)
+    send.add_argument("--request", action="store_true")
+    send.add_argument("--reply-to")
+    send.add_argument("--attach", action="append", default=[])
+    send.add_argument("--file")
+    later("read", "print one unread message", role=True).add_argument("number", nargs="?")
+    later("wait", "block until mail or trouble (Claude side)", role=True)
+    later("status", "show both sides")
+    later("commit", "record a file's sha256", role=True).add_argument("file")
+    later("sign", "sign a stored file", role=True).add_argument("file")
+    later("signatures", "list commits and signatures").add_argument("file", nargs="?")
+    later("end", "close the mailbox")
+    later("hook", "run a hook").add_argument("name", choices=["claude-stop"])
+    later("hooks", "show the hook settings").add_argument("action", choices=["show"])
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        return args.handler(args)
+    except CollabError as err:
+        print(f"collab: {printable(err)}", file=sys.stderr)
+    except OSError as err:
+        print(f"collab: {printable(storage_error(err.filename or 'a file', err))}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
