@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -383,6 +384,83 @@ def test_mailbox_size_limit_is_enforced(mailbox, monkeypatch, tmp_path):
     source.write_bytes(b"y" * 1500)
     with pytest.raises(CollabError, match="size limit"):
         mailbox.store_attachment(source)
+
+
+# Bounded scans ----------------------------------------------------------------------
+
+
+def test_send_cap_scan_is_fast_with_500_planted_hard_links(mailbox, box):
+    mailbox.write_message("cto", "astra", "inform", "one")
+    for number in range(2, 502):
+        os.link(box / "msg" / "1.msg", box / "msg" / f"{number}.msg")
+    start = time.monotonic()
+    assert mailbox.write_message("cto", "astra", "inform", "x") == 502
+    assert time.monotonic() - start < 2
+
+
+def test_send_cap_scan_is_fast_with_many_messages_not_ready(mailbox, box):
+    for number in range(1, 1001):
+        plant(box / "msg" / f"{number}.msg", GOOD)
+        os.link(box / "msg" / f"{number}.msg", box / "msg" / f".tmp-{number}")
+    start = time.monotonic()
+    assert mailbox.write_message("cto", "astra", "inform", "x") == 1001
+    assert time.monotonic() - start < 2
+
+
+def test_send_cap_looks_at_no_more_than_the_newest_ids(mailbox, monkeypatch):
+    for _ in range(collab.SEND_LIMIT):
+        mailbox.write_message("cto", "astra", "inform", "x")
+    monkeypatch.setattr(collab, "CAP_SCAN_IDS", 10)
+    seen = []
+    real_load = Mailbox.load_message
+    monkeypatch.setattr(Mailbox, "load_message", lambda self, n, **kw: seen.append(n) or real_load(self, n, **kw))
+    mailbox.write_message("cto", "astra", "inform", "x")
+    assert len(seen) == 10 and seen[0] == collab.SEND_LIMIT
+
+
+def test_size_walk_does_not_recurse_into_nested_folders(mailbox, box):
+    # Built and removed with loops: os.makedirs and rmtree recurse too.
+    levels = [box / "files" / "x"]
+    for _ in range(1500):
+        levels.append(levels[-1] / "d")
+    for level in levels:
+        os.mkdir(level)
+    try:
+        assert mailbox.write_message("cto", "astra", "inform", "x") == 1
+    finally:
+        for level in reversed(levels):
+            os.rmdir(level)
+
+
+def test_size_walk_counts_stored_attachments_and_skips_unknown_depth(mailbox, box, tmp_path, monkeypatch):
+    monkeypatch.setattr(collab, "MAILBOX_SIZE_LIMIT", 3000)
+    hidden = box / "files" / "x" / "y"
+    os.makedirs(hidden)
+    with open(hidden / "big", "wb") as handle:
+        handle.truncate(10_000)  # below the known layout: not counted
+    source = tmp_path / "a.md"
+    source.write_bytes(b"y" * 1500)
+    mailbox.store_attachment(source)
+    with pytest.raises(CollabError, match="size limit"):
+        mailbox.write_message("cto", "astra", "inform", "x" * 1500)
+
+
+def test_oversized_stored_attachment_is_refused_before_hashing(mailbox, tmp_path):
+    source = tmp_path / "small.md"
+    source.write_bytes(b"hi")
+    stored = mailbox.store_attachment(source)
+    with open(mailbox.attachment_path(*stored), "r+b") as handle:
+        handle.truncate(4 * 1024**3)
+    start = time.monotonic()
+    with pytest.raises(CollabError, match="limit"):
+        mailbox.attachment_path(*stored)
+    assert time.monotonic() - start < 1
+
+
+def test_planted_highest_id_is_named_in_the_error(mailbox, box):
+    plant(box / "msg" / "999999999.msg", b"junk")
+    with pytest.raises(CollabError, match=r"999999999\.msg.*must remove"):
+        mailbox.write_message("cto", "astra", "inform", "x")
 
 
 # init -----------------------------------------------------------------------------

@@ -33,6 +33,7 @@ ATTACH_LIMIT = 20 * 1024 * 1024  # bytes per attachment
 ATTACH_COUNT_LIMIT = 20  # attachments per message
 SEND_LIMIT = 60  # messages from one role
 SEND_WINDOW = 3600  # seconds
+CAP_SCAN_IDS = 200  # the send cap looks at no more than this many of the newest ids
 MAILBOX_SIZE_LIMIT = 500 * 1024 * 1024  # bytes
 RULES_LIMIT = 16 * 1024  # bytes
 META_LIMIT = 64 * 1024  # bytes
@@ -225,7 +226,9 @@ class Folder(Closing):
         Returns an open fd, NOT_READY while the writer has not removed its
         temporary name, or a reason string when the file is unsafe. Only a
         missing file raises. A temporary name older than STALE_TEMP_AGE
-        seconds belongs to a writer that died: it is removed.
+        seconds belongs to a writer that died: it is removed. When temps is
+        None, the temporary name is not looked for, and a file with two
+        links is NOT_READY: this keeps a scan of many files cheap.
         """
         try:
             fd = os.open(name, READ_FLAGS, dir_fd=self.fd)
@@ -236,6 +239,9 @@ class Folder(Closing):
         info = os.fstat(fd)
         reason = file_problem(info)
         if reason is None and info.st_nlink == 2:
+            if temps is None:
+                os.close(fd)
+                return NOT_READY
             twin = temps.find_temp_twin(info)
             if twin is not None:
                 twin_name, twin_info = twin
@@ -344,6 +350,16 @@ class Folder(Closing):
             os.unlink(name, dir_fd=self.fd)
         except FileNotFoundError:
             pass
+
+    def entries(self):
+        """(name, lstat) for each entry. Never follows a link, never recurses."""
+        found = []
+        for name in self.names():
+            try:
+                found.append((name, os.stat(name, dir_fd=self.fd, follow_symlinks=False)))
+            except OSError:
+                continue
+        return found
 
 
 def open_source(path, follow=False):
@@ -564,7 +580,9 @@ class Mailbox(Closing):
         self.meta = meta
         self.roles = {role: info["agent"] for role, info in meta["roles"].items()}
         self.msg = root.subfolder("msg")
+        self.shown = root.subfolder("shown")
         self.files = root.subfolder("files")
+        self.roles_folder = root.subfolder("roles")
         self._next_id = None
 
     @classmethod
@@ -587,7 +605,7 @@ class Mailbox(Closing):
             raise
 
     def close(self):
-        for folder in (self.msg, self.files, self.root):
+        for folder in (self.msg, self.shown, self.files, self.roles_folder, self.root):
             folder.close()
 
     # Messages
@@ -597,12 +615,15 @@ class Mailbox(Closing):
         ids = [MESSAGE_NAME_RE.fullmatch(name) for name in self.msg.names()]
         return sorted(int(match.group(1)) for match in ids if match)
 
-    def load_message(self, number, at=None):
+    def load_message(self, number, at=None, settle=True):
         """A Message, Malformed with a reason, or NotReady.
 
         Never raises on mailbox content. Only a missing message raises.
+        With settle=False a message with two links is NotReady without a
+        search for its writer's temporary name; scans that skip such
+        files use it.
         """
-        opened = self.msg.open_settled(message_name(number), self.msg, at)
+        opened = self.msg.open_settled(message_name(number), self.msg if settle else None, at)
         if opened is NOT_READY:
             return NotReady(number)
         if isinstance(opened, str):
@@ -649,7 +670,10 @@ class Mailbox(Closing):
             number = self._next_id
             while True:
                 if number > MAX_ID:
-                    raise CollabError("the mailbox has no message ids left")
+                    raise CollabError(
+                        f"no message ids are left: {printable(self.msg.child(f'{MAX_ID}.msg'))} "
+                        "holds the highest id. A person must remove that file"
+                    )
                 if self.msg.link_temp(tmp, fd, self.msg, f"{number}.msg"):
                     break
                 number += 1
@@ -669,13 +693,21 @@ class Mailbox(Closing):
         self.check_send_cap(sender)
 
     def check_size(self, extra):
+        """Add up the known layout only: the mailbox folder, msg/, shown/,
+        files/<sha>/<name> and roles/<role>/. Unknown folders count as
+        entries; nothing below them is read."""
         total = extra
-        for folder, _, names in os.walk(self.path):
-            for name in names:
+        for folder in (self.root, self.msg, self.shown, self.files, self.roles_folder):
+            total += sum(info.st_size for _, info in folder.entries())
+        for parent in (self.files, self.roles_folder):
+            for name, info in parent.entries():
+                if not stat.S_ISDIR(info.st_mode):
+                    continue
                 try:
-                    total += os.lstat(os.path.join(folder, name)).st_size
-                except OSError:
-                    pass
+                    with parent.subfolder(name) as sub:
+                        total += sum(entry.st_size for _, entry in sub.entries())
+                except CollabError:
+                    continue
         if total > MAILBOX_SIZE_LIMIT:
             raise CollabError(
                 f"refused: the mailbox would pass its size limit of {MAILBOX_SIZE_LIMIT} bytes"
@@ -685,13 +717,13 @@ class Mailbox(Closing):
         """Count the sender's well-formed messages from the last hour."""
         cutoff = now() - SEND_WINDOW
         count = 0
-        for number in reversed(self.list_messages()):
+        for number in reversed(self.list_messages()[-CAP_SCAN_IDS:]):
             try:
-                message = self.load_message(number)
+                message = self.load_message(number, settle=False)
             except CollabError:
-                continue
-            if isinstance(message, Malformed):
-                continue
+                continue  # removed since the listing
+            if not isinstance(message, Message):
+                continue  # malformed or not ready: skipped
             when = parse_time(message.time)
             if when < cutoff - CLOCK_SLACK:
                 break
@@ -781,7 +813,14 @@ class Mailbox(Closing):
                 raise refused(path, fd)
             digest = hashlib.sha256()
             try:
+                size = os.fstat(fd).st_size
+                if size > ATTACH_LIMIT:
+                    raise refused(path, f"it is {size} bytes and the limit is {ATTACH_LIMIT}")
+                total = 0
                 while chunk := os.read(fd, CHUNK):
+                    total += len(chunk)
+                    if total > ATTACH_LIMIT:
+                        raise refused(path, f"it grew past the limit of {ATTACH_LIMIT} bytes")
                     digest.update(chunk)
             finally:
                 os.close(fd)
