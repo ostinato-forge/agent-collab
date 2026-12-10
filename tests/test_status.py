@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -110,6 +111,41 @@ def test_status_shows_trouble_escaped(box, home):
 def test_status_works_on_a_closed_mailbox(box, home):
     assert cli(home, "end", "--mailbox", box).code == 0
     assert "state: closed" in lines(status(home, box))
+
+
+REQUEST = b"from: cto\nto: astra\nkind: request\ntime: 2026-12-10T01:02:03Z\n\nPlease look at item %d\n"
+
+
+def test_status_with_5000_planted_messages_is_fast_and_short(box, home):
+    for number in range(1, 5001):
+        plant(box / "msg" / f"{number}.msg", REQUEST % number)
+    for number in range(5001, 5061):
+        plant(box / "msg" / f"{number}.msg", b"garbage")
+    start = time.monotonic()
+    out = lines(status(home, box))
+    elapsed = time.monotonic() - start
+    assert elapsed < 3, elapsed
+    assert len(out) < 150, len(out)
+    assert sum(line.startswith("open request ") for line in out) == collab.STATUS_LIST_LIMIT
+    assert f"and {5000 - collab.STATUS_LIST_LIMIT} more open requests" in out
+    assert sum(line.startswith("malformed ") for line in out) == collab.STATUS_LIST_LIMIT
+    assert f"and {60 - collab.STATUS_LIST_LIMIT} more malformed or unfinished files" in out
+    assert "astra: agent codex, not joined, not listening, 5000 unread" in out
+
+
+def test_status_and_read_count_unread_the_same_way(box, home):
+    assert cli(home, "send", "--as", "cto", "--mailbox", box, input="one\n").code == 0  # 1
+    assert cli(home, "send", "--as", "astra", "--mailbox", box, input="to cto\n").code == 0  # 2
+    plant(box / "msg" / "3.msg", b"garbage")
+    assert cli(home, "send", "--as", "cto", "--mailbox", box, input="four\n").code == 0  # 4
+    assert cli(home, "send", "--as", "cto", "--mailbox", box, input="five\n").code == 0  # 5
+    plant(box / "msg" / "6.msg", REQUEST % 6)
+    os.link(box / "msg" / "6.msg", box / "msg" / ".tmp-writer")
+    ran = cli(home, "read", "--as", "astra", "--mailbox", box)
+    assert "Unread messages left for astra: 2" in ran.out, ran
+    assert "astra: agent codex, not joined, not listening, 2 unread" in lines(status(home, box))
+    with collab.Mailbox.open(box) as mailbox:
+        assert collab.count_unread(mailbox.unread("astra")) == 2
 
 
 def read_body(out):

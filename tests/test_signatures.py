@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 
 import pytest
 
@@ -73,6 +74,25 @@ def test_unknown_role_is_refused(box, home, draft, command):
     one_line_refusal(cli(home, command, "--as", "nobody", "--mailbox", box, draft), "not a role")
 
 
+EVENT_RE = re.compile(r"(\d+) ([a-z][a-z0-9-]*) (\S+Z) (commit|reveal|sign) ([0-9a-f]{12}) (\S+)(, .*)?")
+IGNORED_RE = re.compile(r"(\d+) ([a-z][a-z0-9-]*) (\S+Z) ignored (commit|sign): (.+)")
+
+
+def events(lines):
+    """(id, role, event, short hash, name, note) for each timeline line."""
+    found = []
+    for line in lines:
+        match = EVENT_RE.fullmatch(line)
+        if match:
+            number, role, _, event, short, name, note = match.groups()
+            found.append((int(number), role, event, short, name, (note or "")[2:]))
+    return found
+
+
+def ignored(lines):
+    return [(int(m.group(1)), m.group(4), m.group(5)) for m in map(IGNORED_RE.fullmatch, lines) if m]
+
+
 def test_commit_reveal_sign_then_edit(box, home, draft):
     first = sha(draft)
     assert cli(home, "commit", "--as", "cto", "--mailbox", box, draft).code == 0  # 1
@@ -80,42 +100,78 @@ def test_commit_reveal_sign_then_edit(box, home, draft):
     assert cli(home, "sign", "--as", "astra", "--mailbox", box, draft).code == 0  # 3
 
     out = signatures(home, box, draft)
-    assert out[1] == f"sha256 {first}:"
-    events = out[2:]
-    assert [line.split(":")[0].strip() for line in events] == ["commit", "reveal", "sign"]
-    assert events[0].startswith("  commit: message 1 by cto at ")
-    assert events[1].startswith("  reveal: message 2 by cto at ")
-    assert events[2].startswith("  sign: message 3 by astra at ")
-    assert not any("after the reveal" in line for line in out)
+    assert f"sha256 {first}" in out[1]
+    assert events(out) == [
+        (1, "cto", "commit", first[:12], "draft.md", ""),
+        (2, "cto", "reveal", first[:12], "draft.md", ""),
+        (3, "astra", "sign", first[:12], "draft.md", ""),
+    ]
     assert not any("Nothing signed" in line for line in out)
 
     draft.write_text("Draft two\n")
     second = sha(draft)
     edited = signatures(home, box, draft)
     assert f"Nothing signed this content: sha256 {second}" in edited
-    assert not any(first in line for line in edited)
+    assert events(edited) == []
 
     assert cli(home, "send", "--as", "cto", "--mailbox", box, "--attach", draft, input="Second draft\n").code == 0  # 4
     assert cli(home, "commit", "--as", "cto", "--mailbox", box, draft).code == 0  # 5
     late = signatures(home, box, draft)
-    assert late[1] == f"sha256 {second}:"
-    assert late[2].startswith("  reveal: message 4 by cto at ")
-    assert late[3].startswith("  commit: message 5 by cto at ") and late[3].endswith(", committed after the reveal")
+    assert events(late) == [
+        (4, "cto", "reveal", second[:12], "draft.md", ""),
+        (5, "cto", "commit", second[:12], "draft.md", "committed after the reveal"),
+    ]
     assert late[-1] == f"Nothing signed this content: sha256 {second}"
 
-    everything = signatures(home, box)
-    assert everything.index(f"sha256 {first}:") < everything.index(f"sha256 {second}:")
+    everything = events(signatures(home, box))
+    assert [number for number, *_ in everything] == [1, 2, 3, 4, 5]
+
+
+def test_a_sign_before_any_reveal_is_marked(box, home, draft):
+    assert cli(home, "sign", "--as", "astra", "--mailbox", box, draft).code == 0  # 1
+    assert cli(home, "commit", "--as", "cto", "--mailbox", box, draft).code == 0  # 2
+    assert cli(home, "sign", "--as", "cto", "--mailbox", box, draft).code == 0  # 3
+    short = sha(draft)[:12]
+    assert events(signatures(home, box)) == [
+        (1, "astra", "reveal", short, "draft.md", ""),
+        (1, "astra", "sign", short, "draft.md", "signed before any reveal"),
+        (2, "cto", "commit", short, "draft.md", "committed after the reveal"),
+        (3, "cto", "sign", short, "draft.md", ""),
+    ]
 
 
 def test_signatures_of_an_empty_mailbox(box, home):
-    assert signatures(home, box) == [signatures(home, box)[0], "No commits or signatures."]
-
-
-def test_signatures_skip_bodies_that_do_not_match(box, home):
-    with collab.Mailbox.open(box) as mailbox:
-        mailbox.write_message("cto", "astra", "commit", "commit not-a-hash x\n")
-        mailbox.write_message("cto", "astra", "sign", "sign\n")
     assert signatures(home, box)[1:] == ["No commits or signatures."]
+
+
+def test_a_sign_whose_body_does_not_match_its_attachment_is_ignored(box, home, draft, tmp_path):
+    other = tmp_path / "other.md"
+    other.write_text("Other\n")
+    with collab.Mailbox.open(box) as mailbox:
+        stored = mailbox.store_attachment(other)
+        mailbox.write_message("astra", "cto", "sign", f"sign {sha(draft)} draft.md", attach=[stored])  # 1
+        mailbox.write_message("cto", "astra", "commit", "commit not-a-hash x\n")  # 2
+        mailbox.write_message("cto", "astra", "sign", "sign\n")  # 3
+        mailbox.write_message("cto", "astra", "commit", f"commit {sha(draft)} draft.md\n")  # 4: not the exact form
+    out = signatures(home, box)
+    assert events(out) == [(1, "astra", "reveal", sha(other)[:12], "other.md", "")]
+    assert [(number, kind) for number, kind, _ in ignored(out)] == [(1, "sign"), (2, "commit"), (3, "sign"), (4, "commit")]
+    assert "attachment" in ignored(out)[0][2]
+    assert f"Nothing signed this content: sha256 {sha(draft)}" in signatures(home, box, draft)
+
+
+@pytest.mark.parametrize("source", ["/proc/self/environ", "/dev/null"])
+def test_commit_runs_the_source_checks(box, home, source):
+    one_line_refusal(cli(home, "commit", "--as", "cto", "--mailbox", box, source), "under /")
+    assert os.listdir(box / "msg") == []
+
+
+def test_commit_refuses_a_hidden_home_file(box, home):
+    (home / ".ssh").mkdir()
+    key = home / ".ssh" / "known_hosts"
+    key.write_text("synthetic host key\n")
+    one_line_refusal(cli(home, "commit", "--as", "cto", "--mailbox", box, key), "hidden folder")
+    assert os.listdir(box / "msg") == []
 
 
 def test_commit_and_sign_are_refused_on_a_closed_mailbox_and_signatures_still_work(box, home, draft):
@@ -123,4 +179,4 @@ def test_commit_and_sign_are_refused_on_a_closed_mailbox_and_signatures_still_wo
     assert cli(home, "end", "--mailbox", box).code == 0
     one_line_refusal(cli(home, "commit", "--as", "cto", "--mailbox", box, draft), "closed")
     one_line_refusal(cli(home, "sign", "--as", "astra", "--mailbox", box, draft), "closed")
-    assert f"sha256 {sha(draft)}:" in signatures(home, box)
+    assert events(signatures(home, box)) == [(1, "cto", "commit", sha(draft)[:12], "draft.md", "")]

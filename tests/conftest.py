@@ -1,5 +1,6 @@
 """Shared test setup: make the tool importable and give each test a mailbox."""
 
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -17,9 +18,11 @@ import collab  # noqa: E402
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    fake = tmp_path / "home" / "user"
+    # Canonical, so private state under it is not reached through a link.
+    fake = Path(os.path.realpath(tmp_path)) / "home" / "user"
     fake.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     return fake
 
 
@@ -41,6 +44,12 @@ def plant(path, data):
 
 
 UUID = "0b9c6a52-1d2e-4f3a-9b8c-7d6e5f4a3b2c"
+
+
+def pin_file(home, box):
+    """Where this side's pin for box lives under the test home."""
+    key = hashlib.sha256(os.fsencode(os.path.realpath(box))).hexdigest()
+    return Path(home) / ".local" / "state" / "agent-collab" / "pins" / key
 
 
 def cli_env(home, **extra):

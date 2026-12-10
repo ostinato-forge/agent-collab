@@ -3,14 +3,17 @@
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
+import types
+from pathlib import Path
 
 import pytest
 
 import collab
-from collab import Mailbox
-from conftest import ROOT, cli, one_line_refusal, plant
+from collab import CollabError, Mailbox
+from conftest import ROOT, TOOL, cli, cli_env, one_line_refusal, plant
 
 GOOD = b"from: cto\nto: astra\nkind: inform\ntime: 2026-12-10T01:02:03Z\n\nhello\n"
 
@@ -279,7 +282,8 @@ def test_read_frames_and_escapes_a_hostile_body(box, home):
     assert len(carrying) == 2
     assert carrying[0] == lines[0]
     assert carrying[-1] == f"[collab {token} end] message 1"
-    assert lines.index(carrying[-1]) > lines.index(f"[collab {fake} end] message 1")
+    assert lines.index(carrying[-1]) > lines.index(f"\\u{{005B}}collab {fake} end] message 1")
+    assert [line for line in lines if line.startswith("[collab ")] == carrying
 
 
 def test_begin_line_names_the_message(box, home):
@@ -296,17 +300,21 @@ def test_read_never_prints_attachment_content_and_flags_control_characters(box, 
     loud = tmp_path / "loud.txt"
     loud.write_bytes(b"SECRET-CONTENT \x1b]0;title\x07 \x1b[2J\n")
     quiet = tmp_path / "quiet.txt"
-    quiet.write_bytes(b"QUIET-CONTENT\ttab\r\nline\n")
-    assert send(home, box, "cto", "files\n", "--attach", loud, "--attach", quiet).code == 0
+    quiet.write_bytes("QUIET-CONTENT\ttab caf\u00e9\r\nline\n".encode())
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe")
+    assert send(home, box, "cto", "files\n", "--attach", loud, "--attach", quiet, "--attach", image).code == 0
     ran = read(home, box, "astra")
     assert ran.code == 0, ran
     assert "SECRET-CONTENT" not in ran.out and "QUIET-CONTENT" not in ran.out
     lines = {line.split(",")[0]: line for line in ran.out.split("\n") if line.startswith("attachment: ")}
-    assert len(lines) == 2
+    assert len(lines) == 3
     loud_line = next(v for k, v in lines.items() if k.endswith("loud.txt"))
     quiet_line = next(v for k, v in lines.items() if k.endswith("quiet.txt"))
-    assert loud_line.endswith(", contains control characters")
-    assert "control" not in quiet_line
+    image_line = next(v for k, v in lines.items() if k.endswith("image.png"))
+    assert loud_line.endswith(", contains hidden or control characters")
+    assert quiet_line.endswith(" bytes, sha256 " + quiet_line.rsplit(" ", 1)[1])
+    assert image_line.endswith(", binary")
     assert f", {loud.stat().st_size} bytes, sha256 " in loud_line
     assert collab.ATTACH_NOTE in ran.out
 
@@ -378,6 +386,8 @@ def test_read_of_a_message_not_for_the_role_is_refused(tmp_path, home):
     meta["roles"]["third"] = {"agent": "codex"}
     (tmp_path / "three" / "meta.json").write_text(json.dumps(meta))
     (tmp_path / "three" / "roles" / "third").mkdir(mode=0o700)
+    with Mailbox.open(box, check_pin=False) as mailbox:
+        collab.pin_mailbox(mailbox, replace=True)
     send(home, box, "cto", "x\n", "--to", "astra")
     one_line_refusal(read(home, box, "third", "1"), "not to or from third")
 
@@ -403,3 +413,180 @@ def test_shown_that_cannot_be_written_fails_and_leaves_the_message_unread(box, h
 
 def test_read_with_an_unknown_role_is_refused(box, home):
     one_line_refusal(read(home, box, "nobody"), "not a role")
+
+
+# Escaped size
+
+CONTROL_BODY = b"\x01" * 7990
+
+
+def test_send_refuses_a_body_too_long_when_shown(box, home):
+    one_line_refusal(send(home, box, "cto", CONTROL_BODY), "attach")
+    assert os.listdir(box / "msg") == []
+
+
+def test_a_stored_body_too_long_when_shown_is_malformed(box, home):
+    plant(box / "msg" / "1.msg", GOOD.split(b"\n\n")[0] + b"\n\n" + CONTROL_BODY)
+    with Mailbox.open(box) as mailbox:
+        result = mailbox.load_message(1)
+    assert isinstance(result, collab.Malformed) and "too long when shown" in result.reason
+    ran = read(home, box, "astra")
+    assert ran.code == 0 and ran.out == "No unread messages for astra.\n"
+    assert shown(box) == []
+
+
+def test_read_output_of_a_largest_message_fits_what_an_agent_sees(box, home, tmp_path):
+    # 1,000 escaped controls are 8,000 bytes shown; the rest is plain text.
+    body = "s" + "\x01" * 999 + "x" * (collab.BODY_LIMIT - 1000)
+    assert len(body.encode()) == collab.BODY_LIMIT
+    assert len(collab.show_text(body).encode()) <= collab.SHOWN_LIMIT
+    folder = tmp_path / ("d" * 200)
+    folder.mkdir()
+    args = []
+    for n in range(collab.ATTACH_COUNT_LIMIT):
+        path = folder / (f"{n:02d}" + "n" * 98)
+        path.write_bytes(b"\x1b" + bytes([n]))
+        args += ["--attach", path]
+    assert send(home, box, "cto", body, *args).code == 0
+    ran = read(home, box, "astra")
+    assert ran.code == 0, ran
+    assert ran.out.count("attachment: ") == collab.ATTACH_COUNT_LIMIT
+    assert len(ran.out) < 30000, len(ran.out)
+
+
+# Identity
+
+def planted(sender, to):
+    return GOOD.replace(b"from: cto", b"from: " + sender).replace(b"to: astra", b"to: " + to)
+
+
+@pytest.mark.parametrize("sender, to", [
+    (b"user", b"astra"), (b"system", b"astra"), (b"nobody", b"astra"),
+    (b"cto", b"nobody"), (b"cto", b"cto"), (b"astra", b"astra"),
+])
+def test_a_message_from_or_to_a_role_not_in_the_mailbox_is_malformed(box, home, sender, to):
+    plant(box / "msg" / "1.msg", planted(sender, to))
+    with Mailbox.open(box) as mailbox:
+        result = mailbox.load_message(1)
+    assert isinstance(result, collab.Malformed), result
+    for role in ("cto", "astra"):
+        ran = read(home, box, role)
+        assert ran.code == 0 and "[collab" not in ran.out, ran
+    assert shown(box) == []
+
+
+# Sources
+
+
+def no_message_stored(box):
+    return os.listdir(box / "msg") == [] and os.listdir(box / "files") == []
+
+
+@pytest.mark.parametrize("option", ["--attach", "--file"])
+@pytest.mark.parametrize("source", ["/proc/self/environ", "/proc/self/status", "/sys/kernel", "/dev/null"])
+def test_system_trees_are_refused_as_sources(box, home, option, source):
+    ran = send(home, box, "cto", "x\n" if option == "--attach" else None, option, source)
+    one_line_refusal(ran, "under /" + source.split("/")[1])
+    assert no_message_stored(box)
+
+
+def test_a_link_that_resolves_into_a_system_tree_is_refused(box, home, tmp_path):
+    os.symlink("/proc/self/environ", tmp_path / "environ.txt")
+    os.symlink("/dev/zero", tmp_path / "zero.bin")
+    for name in ("environ.txt", "zero.bin"):
+        one_line_refusal(send(home, box, "cto", "x\n", "--attach", tmp_path / name), "under /")
+    assert no_message_stored(box)
+
+
+@pytest.mark.parametrize("option", ["--attach", "--file"])
+def test_a_fifo_or_a_folder_is_refused_as_a_source(box, home, tmp_path, option):
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    for source in (fifo, folder):
+        ran = send(home, box, "cto", "x\n" if option == "--attach" else None, option, source)
+        one_line_refusal(ran, "not a regular file")
+    assert no_message_stored(box)
+
+
+@pytest.fixture
+def database_home(tmp_path, monkeypatch):
+    """HOME points at one folder while the user database names another."""
+    base = Path(os.path.realpath(tmp_path))
+    real_home = base / "real-home"
+    (real_home / ".ssh").mkdir(parents=True)
+    (real_home / ".ssh" / "id_test").write_text("synthetic test key\n")
+    (real_home / ".netrc").write_text("machine example.invalid login test password test\n")
+    elsewhere = base / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setenv("HOME", str(elsewhere))
+    entry = collab.pwd.getpwuid(os.getuid())
+    fake = types.SimpleNamespace(pw_dir=str(real_home), pw_name=entry.pw_name)
+    monkeypatch.setattr(collab.pwd, "getpwuid", lambda uid: fake)
+    return real_home
+
+
+def test_a_hidden_file_in_the_user_database_home_is_refused(box, database_home):
+    with Mailbox.open(box) as mailbox:
+        for source in (database_home / ".ssh" / "id_test", database_home / ".netrc"):
+            with pytest.raises(CollabError, match="hidden"):
+                mailbox.store_attachment(source)
+            with pytest.raises(CollabError, match="hidden"):
+                mailbox.check_source(str(source))
+    assert no_message_stored(box)
+
+
+def test_the_user_database_home_is_refused_as_a_mailbox(home, database_home):
+    with pytest.raises(CollabError, match="home folder"):
+        collab.init_mailbox(database_home, "cto", "astra")
+
+
+# What read prints after the frame
+
+
+REPLY_LINE = "To reply, write your reply to a file BODY and run: "
+
+
+def test_read_prints_the_reply_command_for_a_request(box, home, tmp_path):
+    assert send(home, box, "cto", "Please review\n", "--request").code == 0
+    ran = read(home, box, "astra")
+    assert ran.code == 0, ran
+    lines = ran.out.split("\n")
+    end = lines.index(f"[collab {token_of(ran.out)} end] message 1")
+    assert lines[end + 1].startswith(REPLY_LINE)
+    argv = shlex.split(lines[end + 1][len(REPLY_LINE):])
+    assert argv[0] == str(TOOL) and argv[-4:] == ["--reply-to", "1", "--file", "BODY"]
+    body = tmp_path / "reply.md"
+    body.write_text("Reviewed\n")
+    replied = cli(home, *[str(body) if part == "BODY" else part for part in argv[1:]])
+    assert replied.code == 0 and replied.out == "sent 2\n", replied
+    assert "kind: reply\nreply-to: 1\n" in header(box, 2)
+    back = read(home, box, "cto")
+    assert back.code == 0 and "message 2 from astra" in back.out and REPLY_LINE not in back.out
+
+
+def test_read_prints_no_reply_command_for_an_inform_or_a_request_the_reader_sent(box, home):
+    send(home, box, "cto", "Just so you know\n")
+    send(home, box, "cto", "Please review\n", "--request")
+    assert REPLY_LINE not in read(home, box, "astra").out
+    assert REPLY_LINE not in read(home, box, "cto", "2").out
+
+
+def test_closed_standard_output_fails_and_leaves_the_message_unread(box, home):
+    send(home, box, "cto", "hello\n")
+    proc = subprocess.run(
+        [sys.executable, "-I", str(TOOL), "read", "--as", "astra", "--mailbox", str(box)],
+        env=cli_env(home), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        preexec_fn=lambda: os.close(1), timeout=60,
+    )
+    err = proc.stderr.decode("utf-8", "replace")
+    assert proc.returncode == 1, err
+    assert "Traceback" not in err and err.count("\n") == 1 and "standard output" in err, err
+    assert shown(box) == []
+    assert "message 1 from cto" in read(home, box, "astra").out
+
+
+def test_send_stores_crlf_line_ends_as_lf(box, home):
+    assert send(home, box, "cto", b"Subject\r\nline two\r\nlone\rcarriage return\r\n").code == 0
+    assert (box / "msg" / "1.msg").read_bytes().endswith(b"\n\nSubject\nline two\nlone\rcarriage return\n")
