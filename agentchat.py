@@ -20,7 +20,7 @@ import uuid
 
 import broker
 import brokerctl
-from codexbridge import read_token, startup_cursor
+from codexbridge import read_token, resolve_peers, startup_cursor
 from response_protocol import Receipts, TERMINAL, markers, model_text, tracked_id
 
 MAX_EVENT_BYTES = 1024 * 1024
@@ -164,6 +164,9 @@ def stop_child(child: subprocess.Popen[bytes]) -> None:
 
 
 def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
+    peers = resolve_peers(args)
+    peer_set = set(peers)
+    reply_mode = getattr(args, "reply_to", "all")
     client = client or BrokerClient(args.port, read_token(Path(args.token_file)))
     initial = client.call("/status")
     epoch = generation(initial)
@@ -191,9 +194,12 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
         after = cursor
         try:
             while not stop.is_set():
-                payload = client.call("/recv?" + urlencode({"role": args.role, "from": args.peer,
-                    "channel": args.channel, "after_id": after, "wait": 30,
-                    "limit": MAX_PENDING, "generation": epoch}))
+                params: dict[str, Any] = {"role": args.role}
+                if len(peers) == 1:
+                    params["from"] = peers[0]
+                params.update({"channel": args.channel, "after_id": after, "wait": 30,
+                               "limit": MAX_PENDING, "generation": epoch})
+                payload = client.call("/recv?" + urlencode(params))
                 if generation(payload) != epoch:
                     raise RuntimeError("broker restarted or was cleared; restart the adapter explicitly")
                 messages = payload.get("messages")
@@ -204,7 +210,7 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
                         raise RuntimeError("invalid broker message")
                     if message["id"] <= after or not isinstance(message.get("body"), str):
                         raise RuntimeError("broker message cursor moved backwards")
-                    if (message.get("to") != args.role or message.get("from") != args.peer
+                    if (message.get("to") != args.role or message.get("from") not in peer_set
                             or message.get("channel") != args.channel
                             or message.get("kind") not in ("chat", "signal")):
                         raise RuntimeError("broker returned a message outside this route")
@@ -271,6 +277,7 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
 
     threads = [threading.Thread(target=fn, daemon=True) for fn in (receive, write, read, drain_errors)]
     submitted: dict[str, int] = {}
+    last_sender: str = peers[0]
     completed = 0
     receipts = Receipts()
 
@@ -309,7 +316,7 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
     try:
         for thread in threads:
             thread.start()
-        emit("ready", role=args.role, peer=args.peer, channel=args.channel,
+        emit("ready", role=args.role, peer=peers[0], peers=peers, channel=args.channel,
              after_id=cursor, max_turns=args.max_turns, timeout=args.timeout)
         while time.monotonic() < deadline:
             try:
@@ -336,6 +343,8 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
                     continue
                 if value["kind"] == "chat":
                     receipts.add(value)
+                    if value.get("from") in peer_set:
+                        last_sender = value["from"]
                 if len(submitted) >= args.max_turns:
                     emit("not_delivered", message_id=value["id"], reason="turn limit reached")
                     number = tracked_id(value)
@@ -362,8 +371,16 @@ def run(args: argparse.Namespace, client: BrokerClient | None = None) -> int:
                     if generation(status) != epoch:
                         raise RuntimeError("broker restarted or was cleared before result delivery")
                     body = result_body(value).replace(client.token, "[redacted]")
-                    sent = client.call("/send", {"to": args.peer, "from": args.role,
-                        "body": body, "kind": "chat", "channel": args.channel, "generation": epoch})
+                    targets = [last_sender] if reply_mode == "sender" else peers
+                    send_payload: dict[str, Any] = {
+                        "from": args.role, "body": body, "kind": "chat",
+                        "channel": args.channel, "generation": epoch,
+                    }
+                    if len(targets) == 1:
+                        send_payload["to"] = targets[0]
+                    else:
+                        send_payload["to_roles"] = targets
+                    sent = client.call("/send", send_payload)
                     completed += 1
                     emit("turn_completed", turn=completed, session_id=value.get("session_id"),
                          is_error=bool(value.get("is_error")), broker_response=sent)
@@ -388,7 +405,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     claude = sub.add_parser("claude", help="Bridge one persistent Claude process to broker chat")
     claude.add_argument("--role", required=True)
-    claude.add_argument("--peer", required=True)
+    claude.add_argument("--peer")
+    claude.add_argument("--peers", help="Comma-separated peer roles for a multi-agent room")
+    claude.add_argument("--reply-to", choices=("all", "sender"), default="all",
+                        help="In room mode, reply to all peers (default) or only the triggering sender")
     claude.add_argument("--channel", required=True)
     claude.add_argument("--port", type=int, default=broker.DEFAULT_PORT)
     claude.add_argument("--token-file", default=str(broker.DEFAULT_TOKEN_FILE))
@@ -409,9 +429,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    if (not broker.valid_role(args.role) or not broker.valid_role(args.peer) or args.role == args.peer
+    peers = resolve_peers(args)
+    if (not broker.valid_role(args.role) or not peers
+            or not all(broker.valid_role(p) for p in peers)
+            or args.role in peers
             or not broker.valid_channel(args.channel)):
-        parser.error("role and peer must be different valid names; channel must be valid")
+        parser.error("role and peer(s) must be different valid names; channel must be valid")
     if not 1 <= args.max_turns <= 100 or not 1 <= args.timeout <= 86400:
         parser.error("max-turns must be 1 to 100 and timeout must be 1 to 86400")
     if not args.repo.is_dir():

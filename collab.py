@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 
 
-ROLES = ("architect", "builder")
+ROLES = ("architect", "builder", "reviewer")
 TASK_STATUSES = (
     "proposed",
     "in_progress",
@@ -197,6 +197,7 @@ def default_state(project_name: str) -> dict[str, Any]:
             "total": 0,
             "queued_for_architect": 0,
             "queued_for_builder": 0,
+            "queued_for_reviewer": 0,
             "proposed": 0,
             "in_progress": 0,
             "in_review": 0,
@@ -208,6 +209,7 @@ def default_state(project_name: str) -> dict[str, Any]:
         "roles": {
             "architect": default_role_state(),
             "builder": default_role_state(),
+            "reviewer": default_role_state(),
         },
     }
 
@@ -452,6 +454,7 @@ def ensure_initialized(root: Path) -> None:
         ),
         collab / "inbox" / "architect.md": "# Architect Inbox\n\n",
         collab / "inbox" / "builder.md": "# Builder Inbox\n\n",
+        collab / "inbox" / "reviewer.md": "# Reviewer Inbox\n\n",
         collab / "tasks" / "README.md": "# Tasks\n\n",
         collab / "reviews" / "README.md": "# Reviews\n\n",
     }
@@ -686,6 +689,7 @@ def summary_for_tasks(tasks: list[dict[str, Any]]) -> dict[str, int]:
         "total": len(tasks),
         "queued_for_architect": 0,
         "queued_for_builder": 0,
+        "queued_for_reviewer": 0,
         "proposed": 0,
         "in_progress": 0,
         "in_review": 0,
@@ -702,6 +706,8 @@ def summary_for_tasks(tasks: list[dict[str, Any]]) -> dict[str, int]:
             summary["queued_for_architect"] += 1
         if assignee_role == "builder" and status != "done":
             summary["queued_for_builder"] += 1
+        if assignee_role == "reviewer" and status != "done":
+            summary["queued_for_reviewer"] += 1
     return summary
 
 
@@ -1068,7 +1074,7 @@ def role_sync_age(role_state: dict[str, Any]) -> int | None:
 
 
 def peer_is_stale(state: dict[str, Any], *, role: str, max_age_seconds: int) -> tuple[str, bool, int | None]:
-    peer_role = next(item for item in ROLES if item != role)
+    peer_role = default_peer(role)
     peer_state = default_role_state()
     peer_state.update(state["roles"].get(peer_role, {}))
     age_seconds = role_sync_age(peer_state)
@@ -1083,7 +1089,7 @@ def peer_sync_summary(
     role: str,
     max_age_seconds: int,
 ) -> tuple[str, str]:
-    peer_role = next(item for item in ROLES if item != role)
+    peer_role = default_peer(role)
     peer_state = default_role_state()
     peer_state.update(state["roles"].get(peer_role, {}))
     age_seconds = role_sync_age(peer_state)
@@ -1410,7 +1416,9 @@ def git_hooks_dir(root: Path) -> Path | None:
 
 
 def default_peer(role: str) -> str:
-    return next(item for item in ROLES if item != role)
+    if role == "builder":
+        return "architect"
+    return "builder"
 
 
 def hook_backup_path(root: Path, hook_name: str) -> Path:
@@ -2188,6 +2196,7 @@ def command_status(root: Path) -> int:
         "done",
         "queued_for_architect",
         "queued_for_builder",
+        "queued_for_reviewer",
     ):
         print(f"  {key}: {state['summary'][key]}")
     print("")
@@ -2587,10 +2596,13 @@ def command_review(
         task = tasks_by_id(tasks).get(task_id)
         if task is None:
             raise SystemExit(f"task not found: {task_id}")
+        review_role = actor_role(actor)
+        if review_role is None:
+            review_role = task.get("assignee_role") if task.get("assignee_role") in ("architect", "reviewer") else "architect"
         readiness = ensure_sync_ready(
             root,
             actor=actor,
-            role=actor_role(actor) or "architect",
+            role=review_role,
             context="review",
             allow_unsynced=allow_unsynced,
             task_id=task_id,

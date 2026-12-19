@@ -123,6 +123,7 @@ RESPONSE_DEFAULTS = {"ack_timeout": 30, "progress_timeout": 120, "max_nudges": 2
 RESPONSE_STATES = frozenset({"acknowledged", "working", "answered", "failed"})
 RESPONSE_TERMINAL = frozenset({"answered", "failed", "timed_out"})
 MAX_TRACKED_RESPONSES = 4096
+MAX_ROOM_RECIPIENTS = 16
 
 
 def response_policy(value: Any) -> dict[str, int]:
@@ -189,6 +190,73 @@ class MessageStore:
             self._messages.append(msg)
             self._condition.notify_all()
         return dict(msg)
+
+    def send_many(
+        self,
+        *,
+        to_roles: list[str],
+        from_actor: str,
+        body: str,
+        kind: str = "signal",
+        channel: str | None = None,
+        expected_generation: str | None = None,
+        response: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        unique_roles: list[str] = []
+        seen: set[str] = set()
+        for role in to_roles:
+            if not isinstance(role, str) or not valid_role(role):
+                raise TypeError("every entry in to_roles must be a valid role name")
+            if role not in seen:
+                seen.add(role)
+                unique_roles.append(role)
+        if not unique_roles or len(unique_roles) > MAX_ROOM_RECIPIENTS:
+            raise TypeError(f"to_roles must contain 1 to {MAX_ROOM_RECIPIENTS} valid roles")
+        policy = response_policy(response) if response is not None else None
+        if policy is not None and (kind != "chat" or not channel or from_actor in seen):
+            raise ValueError("response tracking requires chat, a channel, and distinct roles")
+        turn_id = secrets.token_hex(8)
+        now = utc_now().isoformat()
+        created: list[dict[str, Any]] = []
+        with self._condition:
+            if expected_generation is not None and expected_generation != self._generation:
+                raise ValueError("broker generation changed")
+            if policy is not None and len(self._responses) + len(unique_roles) > MAX_TRACKED_RESPONSES:
+                raise ValueError("response tracking capacity reached; archive and clear the broker")
+            for target in unique_roles:
+                msg: dict[str, Any] = {
+                    "id": len(self._messages) + 1,
+                    "to": target,
+                    "to_roles": list(unique_roles),
+                    "turn_id": turn_id,
+                    "from": from_actor,
+                    "body": body,
+                    "kind": kind,
+                    "channel": channel,
+                    "at": now,
+                }
+                if policy is not None:
+                    msg["response_required"] = True
+                    record = {
+                        "message_id": msg["id"], "generation": self._generation,
+                        "from": from_actor, "to": target, "channel": channel,
+                        "state": "queued", "detail": "", "nudges": 0,
+                        "updated": now, "policy": policy,
+                        "overdue": False,
+                    }
+                    self._set_response_deadline(record, policy["ack_timeout"])
+                    self._responses[msg["id"]] = record
+                self._messages.append(msg)
+                created.append(dict(msg))
+            self._condition.notify_all()
+            gen = self._generation
+        return {
+            "turn_id": turn_id,
+            "to_roles": list(unique_roles),
+            "messages": created,
+            "count": len(created),
+            "generation": gen,
+        }
 
     def _set_response_deadline(self, record: dict[str, Any], seconds: int) -> None:
         record["_due"] = self._clock() + seconds
@@ -401,9 +469,21 @@ class MessageStore:
         from_actor: str | None = None,
         channel: str | None = None,
         limit: int | None = None,
+        dedupe: bool = False,
     ) -> list[dict[str, Any]]:
         with self._condition:
-            return self._filter_locked(
+            if not dedupe:
+                return self._filter_locked(
+                    role=role,
+                    to_role=to_role,
+                    since=since,
+                    after_id=after_id,
+                    kind=kind,
+                    from_actor=from_actor,
+                    channel=channel,
+                    limit=limit,
+                )
+            raw = self._filter_locked(
                 role=role,
                 to_role=to_role,
                 since=since,
@@ -411,8 +491,20 @@ class MessageStore:
                 kind=kind,
                 from_actor=from_actor,
                 channel=channel,
-                limit=limit,
+                limit=None,
             )
+            deduped: list[dict[str, Any]] = []
+            seen_turns: set[str] = set()
+            for msg in raw:
+                turn_id = msg.get("turn_id")
+                if isinstance(turn_id, str) and turn_id:
+                    if turn_id in seen_turns:
+                        continue
+                    seen_turns.add(turn_id)
+                deduped.append(msg)
+            if limit is not None and limit >= 0:
+                deduped = deduped[-limit:] if limit else []
+            return deduped
 
     def begin_receive(self, *, role: str, from_actor: str | None,
                       channel: str | None, kind: str | None = None) -> tuple[tuple[str, str | None, str | None, str | None], dict[str, Any]]:
@@ -598,12 +690,25 @@ class BrokerHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         to = body.get("to")
+        to_roles = body.get("to_roles")
         from_actor = body.get("from")
         text = body.get("body")
         kind = body.get("kind", "signal")
         channel = body.get("channel")
 
-        if not isinstance(to, str) or not valid_role(to):
+        if to is not None and to_roles is not None:
+            self._json_response({"error": "specify either to or to_roles, not both"}, status=400)
+            return
+        if to_roles is not None:
+            if (not isinstance(to_roles, list) or not to_roles
+                    or len(to_roles) > MAX_ROOM_RECIPIENTS
+                    or not all(isinstance(r, str) and valid_role(r) for r in to_roles)):
+                self._json_response(
+                    {"error": f"to_roles must be a list of 1 to {MAX_ROOM_RECIPIENTS} valid role names"},
+                    status=400,
+                )
+                return
+        elif not isinstance(to, str) or not valid_role(to):
             self._json_response({"error": "to must be a valid role name"}, status=400)
             return
         if not isinstance(from_actor, str) or not valid_role(from_actor):
@@ -643,7 +748,8 @@ class BrokerHandler(BaseHTTPRequestHandler):
         if "response" in body:
             try:
                 policy = response_policy(body["response"])
-                if kind != "chat" or not channel or to == from_actor:
+                recipients = to_roles if to_roles is not None else [to]
+                if kind != "chat" or not channel or from_actor in recipients:
                     raise ValueError("response tracking requires chat, a channel, and distinct roles")
             except ValueError as exc:
                 self._json_response({"error": str(exc)}, status=400)
@@ -653,19 +759,33 @@ class BrokerHandler(BaseHTTPRequestHandler):
             self._json_response({"error": "generation must be a string"}, status=400)
             return
         try:
-            message = self._store.send(
-                to=to,
-                from_actor=from_actor,
-                body=text,
-                kind=kind,
-                channel=channel,
-                expected_generation=generation,
-                response=policy,
-            )
+            if to_roles is not None:
+                result = self._store.send_many(
+                    to_roles=to_roles,
+                    from_actor=from_actor,
+                    body=text,
+                    kind=kind,
+                    channel=channel,
+                    expected_generation=generation,
+                    response=policy,
+                )
+            else:
+                result = self._store.send(
+                    to=to,
+                    from_actor=from_actor,
+                    body=text,
+                    kind=kind,
+                    channel=channel,
+                    expected_generation=generation,
+                    response=policy,
+                )
+        except TypeError as exc:
+            self._json_response({"error": str(exc)}, status=400)
+            return
         except ValueError as exc:
             self._json_response({"error": str(exc)}, status=409)
             return
-        self._json_response(message, status=201)
+        self._json_response(result, status=201)
 
     def _handle_response(self) -> None:
         body = self._read_json()
@@ -708,6 +828,11 @@ class BrokerHandler(BaseHTTPRequestHandler):
         if filters is None:
             return
         filters.pop("wait")
+        dedupe_raw = parse_qs(parsed.query).get("dedupe", [None])[0]
+        if dedupe_raw is not None and dedupe_raw not in ("0", "1", "true", "false"):
+            self._json_response({"error": "dedupe must be 0, 1, true, or false"}, status=400)
+            return
+        dedupe = dedupe_raw in ("1", "true")
         if not any(
             filters.get(key) is not None
             for key in ("role", "to_role", "kind", "from_actor", "channel")
@@ -717,7 +842,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 status=400,
             )
             return
-        messages = self._store.history(**filters)
+        messages = self._store.history(**filters, dedupe=dedupe)
         self._json_response({"messages": messages, "count": len(messages)})
 
     def _parse_filters(

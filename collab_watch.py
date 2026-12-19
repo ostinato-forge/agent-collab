@@ -309,9 +309,11 @@ def _pos_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def parse_reply(raw: str, *, role: str, peer: str, channel: str,
-                generation: str, last_id: int) -> list[dict[str, Any]]:
+def parse_reply(raw: str, *, role: str, peer: str = "", channel: str,
+                generation: str, last_id: int,
+                peers: set[str] | list[str] | tuple[str, ...] | None = None) -> list[dict[str, Any]]:
     """Validate the whole reply before anything is emitted or saved."""
+    allowed_peers = set(peers) if peers is not None else {peer}
     try:
         data = json.loads(raw)
     except ValueError as exc:
@@ -335,7 +337,7 @@ def parse_reply(raw: str, *, role: str, peer: str, channel: str,
             raise WatchExit("protocol_violation", EXIT_PROTOCOL, "id %d not above %d" % (mid, prev))
         prev = mid
         route = (m.get("to"), m.get("from"), m.get("channel"))
-        if route != (role, peer, channel):
+        if m.get("to") != role or m.get("from") not in allowed_peers or m.get("channel") != channel:
             raise WatchExit("protocol_violation", EXIT_PROTOCOL, "id %d bad route %s" % (mid, esc(route, 120)))
         if m.get("kind") not in KINDS or not isinstance(m.get("body", ""), str):
             raise WatchExit("protocol_violation", EXIT_PROTOCOL, "id %d bad kind or body" % mid)
@@ -369,15 +371,16 @@ def format_event(m: dict[str, Any]) -> str:
 
 # ---------- watch loop ----------
 
-def watch(*, state_dir: str, role: str, peer: str, channel: str, wait: int,
+def watch(*, state_dir: str, role: str, peer: str = "", channel: str, wait: int,
           call: Callable[[int], str], backoff: tuple[float, ...] = DEFAULT_BACKOFF,
           sleep: Callable[[float], None] = time.sleep, out: Callable[[str], None] = emit,
-          max_loops: int | None = None) -> None:
+          max_loops: int | None = None,
+          peers: set[str] | list[str] | tuple[str, ...] | None = None) -> None:
     check_state_dir(state_dir)
     lock_fd = acquire_lock(state_dir)
     try:
-        _watch_locked(state_dir=state_dir, role=role, peer=peer, channel=channel, call=call,
-                      backoff=backoff, sleep=sleep, out=out, max_loops=max_loops)
+        _watch_locked(state_dir=state_dir, role=role, peer=peer, peers=peers, channel=channel,
+                      call=call, backoff=backoff, sleep=sleep, out=out, max_loops=max_loops)
     finally:
         os.close(lock_fd)
 
@@ -385,19 +388,21 @@ def watch(*, state_dir: str, role: str, peer: str, channel: str, wait: int,
 def _watch_locked(*, state_dir: str, role: str, peer: str, channel: str,
                   call: Callable[[int], str], backoff: tuple[float, ...],
                   sleep: Callable[[float], None], out: Callable[[str], None],
-                  max_loops: int | None) -> None:
+                  max_loops: int | None,
+                  peers: set[str] | list[str] | tuple[str, ...] | None = None) -> None:
     cursor = read_cursor(state_dir)
     if cursor is None:
         raise WatchExit("no_cursor", EXIT_STATE, "run init first")
     generation, last_id = cursor
+    peer_label = ",".join(peers) if peers is not None else peer
     out("WATCH_START role=%s peer=%s channel=%s generation=%s after_id=%d at=%s" % (
-        role, peer, channel, generation, last_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        role, peer_label, channel, generation, last_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     failures = 0
     loops = 0
     while max_loops is None or loops < max_loops:
         loops += 1
         try:
-            msgs = parse_reply(call(last_id), role=role, peer=peer, channel=channel,
+            msgs = parse_reply(call(last_id), role=role, peer=peer, peers=peers, channel=channel,
                                generation=generation, last_id=last_id)
         except Retryable as exc:
             failures += 1
@@ -427,6 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run")
     run.add_argument("--role", default="host-builder")
     run.add_argument("--peer", default="architect")
+    run.add_argument("--peers", help="comma-separated peer roles for a multi-agent room (overrides --peer)")
     run.add_argument("--channel", default="dm:architect:host-builder")
     run.add_argument("--port", type=int, default=9115)
     run.add_argument("--wait", type=int, default=DEFAULT_WAIT)
@@ -454,9 +460,9 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, on_term)
     try:
         if args.command == "run":
-            for name in ("role", "peer"):
-                if not ROLE_RE.fullmatch(getattr(args, name)):
-                    raise WatchExit("bad_argument", EXIT_STATE, name)
+            peer_list = [p.strip() for p in args.peers.split(",") if p.strip()] if args.peers else [args.peer]
+            if not ROLE_RE.fullmatch(args.role) or not peer_list or not all(ROLE_RE.fullmatch(p) for p in peer_list) or args.role in peer_list:
+                raise WatchExit("bad_argument", EXIT_STATE, "role or peer")
             if not CHANNEL_RE.fullmatch(args.channel) or not 1 <= args.wait <= 55:
                 raise WatchExit("bad_argument", EXIT_STATE, "channel or wait")
             # Only the literal {port} is substituted; other braces in the command stay as written.
@@ -464,12 +470,15 @@ def main(argv: list[str] | None = None) -> int:
             backoff = tuple(float(x) for x in args.backoff.split(","))
 
             def call(last_id: int) -> str:
-                return run_bounded(base + ["recv", "--role", args.role, "--from-role", args.peer,
-                                           "--channel", args.channel, "--after-id", str(last_id),
-                                           "--wait", str(args.wait)],
-                                   timeout=args.wait + SUBPROCESS_GRACE)
+                cmd = base + ["recv", "--role", args.role]
+                if len(peer_list) == 1:
+                    cmd.extend(["--from-role", peer_list[0]])
+                cmd.extend(["--channel", args.channel, "--after-id", str(last_id),
+                            "--wait", str(args.wait)])
+                return run_bounded(cmd, timeout=args.wait + SUBPROCESS_GRACE)
 
-            watch(state_dir=args.state_dir, role=args.role, peer=args.peer, channel=args.channel,
+            watch(state_dir=args.state_dir, role=args.role, peer=peer_list[0],
+                  peers=peer_list if len(peer_list) > 1 else None, channel=args.channel,
                   wait=args.wait, call=call, backoff=backoff)
             return 0
         if args.command in ("init", "rebind"):

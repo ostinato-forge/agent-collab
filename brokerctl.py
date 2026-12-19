@@ -122,9 +122,11 @@ def build_parser() -> argparse.ArgumentParser:
     history.add_argument("--from-role")
     history.add_argument("--channel")
     history.add_argument("--limit", type=int, default=50)
+    history.add_argument("--dedupe", action="store_true",
+                         help="collapse fanned-out room messages sharing a turn_id")
 
-    send = subparsers.add_parser("send", help="Send a message to a role.")
-    send.add_argument("--to", required=True)
+    send = subparsers.add_parser("send", help="Send a message to one or more comma-separated roles.")
+    send.add_argument("--to", required=True, help="Recipient role or comma-separated list of roles")
     send.add_argument("--from-role", required=True)
     send.add_argument("--body", required=True)
     send.add_argument("--kind", choices=VALID_KINDS, default="signal")
@@ -151,6 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--peer", required=True)
     chat.add_argument("--history", type=int, default=20)
 
+    room = subparsers.add_parser("room", help="Open a live multi-agent terminal room.")
+    room.add_argument("--role", required=True)
+    room.add_argument("--channel", required=True)
+    room.add_argument("--peers", required=True, help="Comma-separated peer role names in this room")
+    room.add_argument("--history", type=int, default=30)
+
     subparsers.add_parser("clear", help="Clear all broker messages.")
     return parser
 
@@ -160,12 +168,15 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.command == "send":
+        recipients = parse_role_list(args.to)
+        if not recipients:
+            parser.error("--to must specify one or more valid role names")
         configured = any(value is not None for value in
                          (args.ack_timeout, args.progress_timeout, args.max_nudges))
         if configured and not args.require_response:
             parser.error("response deadlines require --require-response")
         if args.require_response:
-            if args.kind != "chat" or not args.channel or args.to == args.from_role:
+            if args.kind != "chat" or not args.channel or args.from_role in recipients:
                 parser.error("--require-response needs chat, a channel, and distinct roles")
             for name in ("ack_timeout", "progress_timeout"):
                 value = getattr(args, name)
@@ -200,10 +211,15 @@ def main() -> int:
                 token=token,
             )
         elif args.command == "send":
+            recipients = parse_role_list(args.to)
             request: dict[str, object] = {
-                "to": args.to, "from": args.from_role, "body": args.body,
+                "from": args.from_role, "body": args.body,
                 "kind": args.kind, "channel": args.channel,
             }
+            if len(recipients) == 1:
+                request["to"] = recipients[0]
+            else:
+                request["to_roles"] = recipients
             if args.require_response:
                 support = _get_json(f"{base_url}/responses", token=token)
                 generation = support.get("generation")
@@ -217,8 +233,15 @@ def main() -> int:
                     "max_nudges": args.max_nudges if args.max_nudges is not None else 2,
                 }
             payload = _post_json(f"{base_url}/send", request, token=token)
-            if args.require_response and payload.get("response_required") is not True:
-                raise RuntimeError("broker did not confirm response tracking; delivery is uncertain, do not retry automatically")
+            if args.require_response:
+                if len(recipients) == 1:
+                    confirmed = payload.get("response_required") is True
+                else:
+                    msgs = payload.get("messages")
+                    confirmed = (isinstance(msgs, list) and len(msgs) == len(recipients)
+                                 and all(isinstance(m, dict) and m.get("response_required") is True for m in msgs))
+                if not confirmed:
+                    raise RuntimeError("broker did not confirm response tracking; delivery is uncertain, do not retry automatically")
         elif args.command == "responses":
             query = urlencode({"channel": args.channel}) if args.channel else ""
             payload = _get_json(f"{base_url}/responses?{query}", token=token)
@@ -229,6 +252,8 @@ def main() -> int:
             }, token=token)
         elif args.command == "chat":
             return command_chat(args, base_url=base_url, token=token)
+        elif args.command == "room":
+            return command_room(args, base_url=base_url, token=token)
         else:
             payload = _post_json(f"{base_url}/clear", {}, token=token)
     except RuntimeError as exc:
@@ -255,6 +280,8 @@ def recv_query_params(args: argparse.Namespace) -> dict[str, str | int]:
         params["channel"] = args.channel
     if args.limit is not None:
         params["limit"] = args.limit
+    if getattr(args, "dedupe", False):
+        params["dedupe"] = 1
     return params
 
 
@@ -276,6 +303,8 @@ def history_query_params(args: argparse.Namespace) -> dict[str, str | int]:
         params["channel"] = args.channel
     if args.limit is not None:
         params["limit"] = args.limit
+    if getattr(args, "dedupe", False):
+        params["dedupe"] = 1
     return params
 
 
@@ -577,6 +606,166 @@ def command_chat(
     return 1 if receiver_failed.is_set() else 0
 
 
+def parse_role_list(raw: str) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if name not in seen:
+            seen.add(name)
+            result.append(name)
+    return result
+
+
+def parse_room_input(line: str, peers: list[str]) -> tuple[list[str], str]:
+    """Parse optional leading '@peer' or '@p1,@p2' targeting for room messages."""
+    stripped = line.strip()
+    if not stripped.startswith("@"):
+        return list(peers), stripped
+    parts = stripped.split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        return [], ""
+    raw_targets = parts[0].split(",")
+    targets: list[str] = []
+    seen: set[str] = set()
+    peer_set = set(peers)
+    for token in raw_targets:
+        if not token.startswith("@"):
+            return list(peers), stripped
+        name = token[1:].strip()
+        if name not in peer_set:
+            raise ValueError(f"unknown room peer: @{name} (valid: {', '.join(peers)})")
+        if name not in seen:
+            seen.add(name)
+            targets.append(name)
+    return targets, parts[1].strip()
+
+
+def command_room(
+    args: argparse.Namespace,
+    *,
+    base_url: str,
+    token: str | None,
+) -> int:
+    peers = parse_role_list(args.peers)
+    if not peers or args.role in peers:
+        raise RuntimeError("peers must list one or more distinct roles different from --role")
+    peer_set = set(peers)
+    channel = args.channel
+    initial = _get_json(f"{base_url}/status", token=token)
+    generation, receive_cursor = initial.get("generation"), initial.get("total")
+    if not isinstance(generation, str) or not generation or type(receive_cursor) is not int or receive_cursor < 0:
+        raise RuntimeError("broker must provide a valid generation and cursor")
+    history_payload = _get_json(
+        f"{base_url}/history?{urlencode({'channel': channel, 'limit': args.history, 'dedupe': 1})}",
+        token=token,
+    )
+
+    print(
+        f"room ready: {args.role} in {channel} with [{', '.join(peers)}]\n"
+        "type a message to broadcast, @peer msg to target, /peers, /responses, or /quit",
+        flush=True,
+    )
+
+    print_lock = threading.Lock()
+    for message in history_payload.get("messages", []):
+        if (isinstance(message, dict) and type(message.get("id")) is int
+                and message["id"] <= receive_cursor and visible_chat_message(message)):
+            print_message(message, print_lock=print_lock)
+
+    stop_event = threading.Event()
+    receiver_failed = threading.Event()
+
+    def recv_loop() -> None:
+        nonlocal receive_cursor
+        while not stop_event.is_set():
+            try:
+                payload = _get_json(
+                    f"{base_url}/recv?{urlencode({'role': args.role, 'channel': channel, 'after_id': receive_cursor, 'wait': 30, 'generation': generation})}",
+                    token=token,
+                )
+            except RuntimeError as exc:
+                with print_lock:
+                    print(f"[system] receive error: {exc}", file=sys.stderr, flush=True)
+                stop_event.wait(1.0)
+                continue
+
+            try:
+                if payload.get("generation") != generation:
+                    raise RuntimeError("broker restarted or cleared; restart room explicitly")
+                for message in payload.get("messages", []):
+                    if (not isinstance(message, dict) or type(message.get("id")) is not int
+                            or message["id"] <= receive_cursor or message.get("to") != args.role
+                            or message.get("from") not in peer_set or message.get("channel") != channel):
+                        raise RuntimeError("broker returned an invalid room route or cursor")
+                    visible = visible_chat_message(message)
+                    receive_cursor = message["id"]
+                    if visible:
+                        print_message(message, print_lock=print_lock)
+            except RuntimeError as exc:
+                receiver_failed.set()
+                stop_event.set()
+                with print_lock:
+                    print(f"[system] room stopped: {exc}", file=sys.stderr, flush=True)
+                return
+
+    receiver = threading.Thread(target=recv_loop, daemon=True)
+    receiver.start()
+
+    try:
+        while True:
+            try:
+                line = input()
+            except EOFError:
+                break
+            cmd = line.strip()
+            if stop_event.is_set() or cmd in {"/quit", "/exit"}:
+                break
+            if not cmd:
+                continue
+            if cmd == "/peers":
+                with print_lock:
+                    print(f"[system] room peers: {', '.join(peers)}", flush=True)
+                continue
+            if cmd == "/responses":
+                snap = _get_json(f"{base_url}/responses?{urlencode({'channel': channel})}", token=token)
+                with print_lock:
+                    print(json.dumps(snap, indent=2), flush=True)
+                continue
+            try:
+                targets, body = parse_room_input(cmd, peers)
+            except ValueError as exc:
+                with print_lock:
+                    print(f"[system] {exc}", flush=True)
+                continue
+            if not targets or not body:
+                continue
+            req: dict[str, object] = {
+                "from": args.role,
+                "body": body,
+                "kind": "chat",
+                "channel": channel,
+                "generation": generation,
+            }
+            if len(targets) == 1:
+                req["to"] = targets[0]
+            else:
+                req["to_roles"] = targets
+            sent = _post_json(f"{base_url}/send", req, token=token)
+            if isinstance(sent.get("messages"), list) and sent["messages"]:
+                print_message(sent["messages"][0], print_lock=print_lock)
+            else:
+                print_message(sent, print_lock=print_lock)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        receiver.join(timeout=1.0)
+    return 1 if receiver_failed.is_set() else 0
+
+
 def chat_channel(role: str, peer: str) -> str:
     left, right = sorted((role, peer))
     return f"dm:{left}:{right}"
@@ -585,7 +774,7 @@ def chat_channel(role: str, peer: str) -> str:
 def default_peer_for(role: str, explicit_peer: str | None) -> str:
     if explicit_peer:
         return explicit_peer
-    if role == "architect":
+    if role in ("architect", "reviewer"):
         return "builder"
     if role == "builder":
         return "architect"
@@ -615,8 +804,12 @@ def print_message(message: dict[str, object], *, print_lock: threading.Lock) -> 
     sender = sanitize_terminal_text(message.get("from", "?"))
     body = sanitize_terminal_text(message.get("body", ""))
     kind = sanitize_terminal_text(message.get("kind", "signal"))
+    to_roles = message.get("to_roles")
     with print_lock:
         prefix = f"[{timestamp}] {sender}"
+        if isinstance(to_roles, list) and len(to_roles) > 1:
+            rendered_targets = ",".join(sanitize_terminal_text(r) for r in to_roles)
+            prefix += f" -> {rendered_targets}"
         if kind != "chat":
             prefix += f" ({kind})"
         print(f"{prefix}: {body}", flush=True)

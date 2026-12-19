@@ -106,11 +106,28 @@ def snapshot(payload: dict[str, Any]) -> tuple[str, int]:
 
 
 
+def resolve_peers(args: argparse.Namespace) -> list[str]:
+    raw = getattr(args, "peers", None)
+    if raw:
+        items = raw if isinstance(raw, list) else str(raw).split(",")
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            name = str(item).strip()
+            if name and name not in seen:
+                seen.add(name)
+                result.append(name)
+        return result
+    peer = getattr(args, "peer", None)
+    return [peer] if peer else []
+
+
 def startup_cursor(args, client, generation: str, total: int) -> int:
     """Refuse silent loss of pending tasks; replay requires an explicit cursor."""
     after = getattr(args, "after_id", None)
     expected = getattr(args, "generation", None)
     from_now = getattr(args, "from_now", False)
+    allowed_peers = set(resolve_peers(args))
     if after is not None:
         if from_now or expected != generation or type(after) is not int or not 0 <= after <= total:
             raise BridgeError("recovery requires matching generation and a cursor within broker history")
@@ -126,7 +143,7 @@ def startup_cursor(args, client, generation: str, total: int) -> int:
     for item in payload["responses"]:
         if not isinstance(item, dict):
             raise BridgeError("invalid response record during startup")
-        if (item.get("to") == args.role and item.get("from") == args.peer
+        if (item.get("to") == args.role and item.get("from") in allowed_peers
                 and item.get("channel") == args.channel
                 and item.get("state") in ("queued", "acknowledged", "working")):
             number = item.get("message_id")
@@ -171,15 +188,24 @@ def queue_message(thread: str, repo: Path, message: dict[str, Any], timeout: flo
 
 def notify_stop(client: BrokerClient, args: argparse.Namespace, reason: str,
                 queued: int, last_id: int | None) -> None:
-    """Tell the peer once that delivery stopped. Best effort: the broker may be the reason."""
+    """Tell the peer(s) once that delivery stopped. Best effort: the broker may be the reason."""
     # Keep only the first clause of an error, as one line. The broker refuses control characters.
     reason = "".join(c if ord(c) >= 32 and ord(c) != 127 else " " for c in reason.split(";")[0])
     reason = " ".join(reason.split())[:120] or "unknown"
     body = (f"[bridge] delivery to {args.role} stopped: {reason}; queued {queued}; "
             f"last id {'none' if last_id is None else last_id}; start a new bridge to resume")
+    peers = resolve_peers(args)
+    if not peers:
+        return
+    payload: dict[str, Any] = {
+        "from": args.role, "channel": args.channel, "kind": "signal", "body": body,
+    }
+    if len(peers) == 1:
+        payload["to"] = peers[0]
+    else:
+        payload["to_roles"] = peers
     try:
-        client.post("/send", {"to": args.peer, "from": args.role, "channel": args.channel,
-                              "kind": "signal", "body": body}, timeout=5)
+        client.post("/send", payload, timeout=5)
     except Exception:
         pass
 
@@ -190,6 +216,8 @@ def run_bridge(
     clock: Callable[[], float] = time.monotonic,
     report: Callable[[dict[str, Any]], None] = lambda item: print(json.dumps(item), flush=True),
 ) -> int:
+    peers = resolve_peers(args)
+    peer_set = set(peers)
     deadline = clock() + args.max_runtime
     generation, cursor = snapshot(client.get("/status", timeout=min(5, args.max_runtime)))
     high_water = cursor
@@ -204,8 +232,12 @@ def run_bridge(
                 report({"state": "stopped", "reason": reason, "queued": queued})
                 return queued
             wait = min(30, max(1, math.ceil(remaining)))
-            query = urlencode({"role": args.role, "from": args.peer, "channel": args.channel,
-                               "after_id": cursor, "wait": wait, "generation": generation})
+            params: dict[str, Any] = {"role": args.role}
+            if len(peers) == 1:
+                params["from"] = peers[0]
+            params.update({"channel": args.channel, "after_id": cursor,
+                           "wait": wait, "generation": generation})
+            query = urlencode(params)
             payload = client.get("/recv?" + query, timeout=min(wait + 2, remaining))
             current_generation, total = snapshot(payload)
             if current_generation != generation or total < high_water:
@@ -223,7 +255,7 @@ def run_bridge(
                          and message["response_alert_for"] > 0
                          and message.get("response_state") in ("timed_out", "failed"))
                 if (type(message_id) is not int or not cursor < message_id <= total
-                        or message.get("to") != args.role or message.get("from") != args.peer
+                        or message.get("to") != args.role or message.get("from") not in peer_set
                         or message.get("channel") != args.channel
                         or message.get("kind") not in ("chat", "signal")
                         or not isinstance(body, str) or not body.strip()
@@ -315,6 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--role", default="architect")
     parser.add_argument("--peer", default="builder")
+    parser.add_argument("--peers", help="comma-separated peer roles for a multi-agent room (overrides --peer)")
     parser.add_argument("--channel", required=True)
     parser.add_argument("--port", type=bounded_int(1, 65535), default=9111)
     parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE)
@@ -340,8 +373,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if (not ROLE.fullmatch(args.role) or not ROLE.fullmatch(args.peer)
-            or args.role == args.peer or not CHANNEL.fullmatch(args.channel)):
+    peers = resolve_peers(args)
+    if (not ROLE.fullmatch(args.role) or not peers
+            or not all(ROLE.fullmatch(p) for p in peers)
+            or args.role in peers or not CHANNEL.fullmatch(args.channel)):
         parser.error("use distinct valid roles and a valid channel")
     if (not args.thread.strip() or args.thread.startswith("-") or len(args.thread) > 256
             or any(ord(c) < 32 or ord(c) == 127 for c in args.thread)):
