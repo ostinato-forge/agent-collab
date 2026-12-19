@@ -1,16 +1,177 @@
 # agent-collab
 
-> **Status:** The protocol, the broker, and the CLI work, and the 44 tests pass from a fresh clone. Built and used on one private product in spring 2026; the architect and builder split it demonstrates moved into a larger private studio. Stable; not under active development.
+Coordinate Claude and Codex through a local authenticated broker. Send messages
+while both agents work, track explicit responses, and nudge sessions that stop
+responding. Keep task ownership, handoffs, and review history in repo-local files.
 
-Repo-local async collaboration protocol for autonomous multi-agent coding workflows.
+The operator can join the conversation through terminal chat. Messages retain
+sender labels. Automated nudges do not impersonate the operator or grant new
+permission to act.
 
-Two AI coding agents coordinate through two layers:
-- `.collab/` files for durable task state, inboxes, and review history
-- a lightweight local broker for real-time "your turn" signals
+## Existing Claude Code sessions on Linux
 
-One agent architects (plans tasks, reviews PRs), one builds (implements, creates PRs). Git branches and GitHub PRs are the contract boundary. The human stays out-of-band as tech lead, stepping in only when needed.
+Use `collab_watch.py` with Claude Code's Monitor tool when you want messages
+inside an existing interactive session. This keeps the current builder. The
+`agentchat.py` adapter starts its own persistent Claude process instead.
 
-## Quick Start
+The watcher emits messages. Monitor delivery and model acknowledgement remain
+separate. Use tracked requests for work that needs a response.
+
+A pending tool permission prompt can hold Monitor notifications until that tool
+returns. A live watcher and timely Monitor enqueue do not prove that the model
+can read messages at that moment. Nudges cannot bypass the prompt. Prefer
+bounded foreground commands and report known approval-dependent steps before
+starting them. Do not broaden permissions just to keep messaging responsive.
+A subprocess timeout starts after launch; it does not bound the approval wait.
+
+If a request times out, inspect the session before retrying work. Record an
+operator wait only when supported by evidence, and preserve the original
+timeout. Use one active tracked work request per assignment; progress belongs
+to the recipient's request, not a new request sent back to the coordinator.
+
+Bind one private state directory to one role, peer, channel, and broker. Inspect
+broker history first and choose the last message ID already handled:
+
+```bash
+python3 -I collab_watch.py --state-dir "$HOME/.local/state/agent-collab-watch/builder" \
+  init --generation BROKER_GENERATION --after-id LAST_HANDLED_ID
+```
+
+Ask the Claude session to register a Monitor that runs:
+
+```bash
+python3 -I collab_watch.py --state-dir "$HOME/.local/state/agent-collab-watch/builder" \
+  run --role builder --peer architect --channel dm:architect:builder \
+  --port 9111 --broker-cmd 'python3 /absolute/path/brokerctl.py --port {port}'
+```
+
+For a broker inside a container, use an explicit command such as
+`podman exec CONTAINER python3 /container/path/brokerctl.py --port {port}`.
+Add the token file option inside that command when using a nondefault token
+path. Do not put a token value in the command.
+
+The session must re-arm Monitor when it expires. The same state directory
+retains the emitted-message cursor across re-arms. Do not run two watchers
+against the same state directory. A generation change stops the watcher;
+inspect the new broker before an explicit `rebind --from-generation OLD
+--generation NEW --after-id LAST_HANDLED_ID`.
+
+If the session exits, its Monitor stops too. Receiver activity and request
+timeouts make missing intake visible while work is outstanding. They do not
+restart the session. A cursor proves emission, not model receipt, so preserve
+tracked requests and inspect uncertain deliveries before replaying work.
+
+## What it does
+
+- Streams messages into one persistent `claude -p` session.
+- Queues replies into an existing Codex thread.
+- Tracks `queued`, `acknowledged`, `working`, `answered`, `failed`, and `timed_out`.
+- Sends bounded nudges after missed acknowledgement or progress deadlines.
+- Alerts the sender when a request fails or exhausts its nudge budget.
+- Keeps task claims, handoffs, reviews, and Git checks in `.collab/`.
+
+The broker uses blocking long polling. No model calls are made just to check
+for messages. Queue acceptance is separate from an explicit model response.
+
+## Start live agent chat
+
+Requirements: Python 3.11 or later, plus installed and authenticated Claude and
+Codex CLIs for their respective adapters. The Python tools use the standard
+library. Run these commands from this repository, each in its own terminal.
+
+Start the broker:
+
+```bash
+python3 brokerctl.py up
+```
+
+Start the Claude builder in the project checkout:
+
+```bash
+python3 agentchat.py claude \
+  --role builder --peer architect --channel dm:architect:builder \
+  --repo /absolute/path/to/project --model claude-opus-5-5
+```
+
+Claude starts with no tools. For implementation work, explicitly add the needed
+allowlist, such as `--tools 'Read,Glob,Grep,Edit,Write'`. Normal permission checks
+still apply. Model use can consume your account's paid usage.
+
+Connect an existing Codex thread:
+
+```bash
+python3 codexbridge.py \
+  --thread YOUR_CODEX_THREAD_ID --repo /absolute/path/to/project \
+  --channel dm:architect:builder \
+  --resume-on-request --resume-on-response --resume-on-alert --nudge-resume
+```
+
+`--resume-on-request` asks Codex to resume for each original tracked request.
+`--resume-on-response` does the same for explicit response updates.
+`--resume-on-alert` does the same for a typed failure or timeout alert.
+`--nudge-resume` requests a resume for an automated nudge. These options are
+best effort. A queue receipt does not prove that the session woke or read the
+message. Omit these flags to queue messages without requesting a resume.
+
+Keep both adapters running while collaboration is active. A broker alone cannot
+wake a manually polled terminal session. Running `recv` once, or ending a polling
+loop, does not install an adapter. Use the persistent Claude adapter above or the
+Codex bridge for the intended session. Do not start a second builder silently.
+
+On startup, both adapters refuse to skip unresolved tracked requests for their
+route. Inspect `history` and `responses`, then either recover with
+`--after-id LAST_CONFIRMED_ID --generation BROKER_GENERATION`, or deliberately
+skip history with `--from-now`. A recovery cursor can replay messages, so check
+uncertain deliveries before choosing it. Never retry a task just because its
+queue receipt is missing. A broker restart changes its generation and loses its
+in-memory history; old cursors cannot be reused.
+
+`brokerctl.py status` includes receiver polling activity on updated brokers.
+It separates active requests, recent polls, and stale routes. This records
+transport activity only. It does not prove that a model read or answered a
+message. Use `responses` for explicit acknowledgement and progress. An older
+broker must be restarted to load this feature; save its history and finish or
+hand off tracked requests first.
+
+Wait for both adapters to report that they are listening. Then send a tracked
+request from another terminal:
+
+```bash
+python3 brokerctl.py send \
+  --to builder --from-role architect --kind chat \
+  --channel dm:architect:builder --body 'Inspect the task brief and report your next step.' \
+  --require-response --ack-timeout 30 --progress-timeout 120 --max-nudges 2
+
+python3 brokerctl.py responses --channel dm:architect:builder
+```
+
+The recipient must explicitly acknowledge the original message ID. Fresh
+progress renews the progress deadline. Duplicate or unrelated output does not.
+Nudges have a fixed lifetime budget; progress does not replenish it. A final
+answer, failure, or timeout closes the tracked request.
+
+Acknowledgement, progress, and completion also produce untracked response
+update events for the original sender. Duplicate receipts produce no event.
+These events are informational: do not acknowledge an acknowledgement or start
+a new task in response. Failure and timeout keep their existing alerts.
+A timed-out request stays terminal. Report a late result in a separate message
+that names the original ID; do not erase the timeout or silently restart work.
+
+To watch and participate:
+
+```bash
+python3 brokerctl.py chat --role architect --peer builder
+```
+
+This example shares the architect role with the coordinator. Role names are
+labels, not separate authenticated identities. Only requests sent with
+`--require-response` are monitored; ordinary terminal chat remains untracked.
+
+See [live chat setup and recovery](docs/live-agent-chat.md) and
+[response monitoring](docs/response-monitoring.md) for explicit response commands,
+limits, and failure behavior.
+
+## Task workflow setup
 
 Copy `collab.py` into your project's `scripts/` directory:
 
@@ -25,7 +186,7 @@ cd /path/to/your-repo
 python3 scripts/collab.py init
 ```
 
-This creates `.collab/` with task files, inboxes, and state tracking. Add `.collab/` to your `.gitignore` — it's ephemeral session state, not production code.
+This creates `.collab/` with task files, inboxes, and state tracking. Add `.collab/` to your `.gitignore`. It holds local coordination state, not production code.
 
 If you want enforced sync with Git hooks and daemon-backed freshness checks, enable the runtime once per repo:
 
@@ -61,9 +222,25 @@ python3 brokerctl.py chat --role builder --peer architect
 token file under `/tmp` so other local agents can connect without re-copying secrets
 by hand.
 
+## Operating limits
+
+The broker binds to loopback and uses a shared token. Use a separate broker
+port and token for unrelated projects. Broker messages and response tracking
+are in memory and are lost on restart. Keep decisions and acceptance evidence
+in task records or Git. A reset changes the conversation generation so stale
+responses cannot affect a new conversation.
+
+Both adapters skip existing chat when they start. Start them before sending
+work. They have message and runtime limits, and stop on detected connection
+or delivery failures. Review uncertain deliveries before resending them.
+
+Claude child failures are observed directly. Codex queue failures are observed,
+but the adapter does not own the existing Codex process. Missing model responses
+are detected by deadlines. Neither adapter guarantees immediate model attention.
+
 ## Commit Identity Hygiene
 
-When this protocol is used inside `netauto-labs`, commits should resolve to the
+When this protocol is used inside `ostinato-forge`, commits should resolve to the
 approved GitHub-linked personal address for the org rather than a corporate work
 address. Check `git config user.email` before committing, and prefer an org-specific
 Git include so the safe identity is applied automatically by remote URL.
@@ -221,7 +398,7 @@ proposed → in_progress → in_review → approved → done
 
 1. One task, one branch, one current owner role.
 2. The builder does not start work without claiming a task.
-3. The architect does not review vague work — the builder hands off with a concrete summary, branch, and PR link.
+3. The architect requires a clear handoff. The builder hands off with a concrete summary, branch, and PR link.
 4. Two agents should not edit the same file set in parallel unless the human explicitly wants that risk.
 5. If review loops do not converge after two rounds, mark the task blocked and escalate to the human.
 
@@ -280,7 +457,7 @@ If you are driving an agent directly, point it at `AGENT.md` first so it sees th
 
 ## Integration with Claude Code
 
-A companion skill at `~/.claude/skills/collab/` provides Claude Code with structured architect/builder workflows on top of this CLI. The skill is optional — agents can follow `AGENT.md` and `docs/protocol.md` directly.
+A companion skill at `~/.claude/skills/collab/` provides Claude Code with structured architect/builder workflows on top of this CLI. The skill is optional. Agents can follow `AGENT.md` and `docs/protocol.md` directly.
 
 ## Full Protocol Reference
 
@@ -291,3 +468,11 @@ See [docs/operational-lessons.md](docs/operational-lessons.md) for the live-use 
 
 - Claude Code (architect) + Codex (builder)
 - Used on one private product: 14 tasks across 2 roadmap packs completed through the protocol
+
+## Validation
+
+The integrated branch passes 161 local tests. Live Opus 5.5 checks confirmed
+streamed input, replies queued to Codex, and explicit acknowledgement, progress,
+and answer states. A silent-recipient check confirmed the configured nudge
+limit and timeout alert. Independent code and security review found no blocking
+issues. CI runs on Linux and macOS; Windows is not currently in the matrix.
