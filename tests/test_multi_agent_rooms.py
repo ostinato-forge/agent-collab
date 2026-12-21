@@ -402,6 +402,58 @@ def test_roundtable_blind_then_critique(tmp_path: Path):
     assert "Gemini critique" in synth
 
 
+def test_roundtable_driver_flags_error_extraction_and_cwd_fallback(tmp_path: Path):
+    rt_dir = tmp_path / "rt-flags"
+    brief = tmp_path / "brief.md"
+    brief.write_text("# Topic\nCheck flags.\n", encoding="utf-8")
+
+    assert roundtable.main([
+        "init", "--dir", str(rt_dir),
+        "--topic", "Flags Check",
+        "--brief", str(brief),
+        "--repo", str(tmp_path / "missing-repo-path"),
+        "--agents", "codex:codex,claude:claude",
+    ]) == 0
+
+    seen_calls: list[tuple[list[str], Path]] = []
+
+    def fake_runner(cmd: list[str], *, cwd: Path, prompt: str, timeout: int) -> subprocess.CompletedProcess[str]:
+        seen_calls.append((cmd, cwd))
+        if cmd[0] == "claude":
+            out = json.dumps({"result": "ok claude", "session_id": "s1"})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok codex", stderr="")
+
+    args = roundtable.build_parser().parse_args(["run", "--dir", str(rt_dir), "--round", "1"])
+    assert roundtable.cmd_run(args, runner=fake_runner) == 0
+
+    assert len(seen_calls) == 2
+    codex_cmd, codex_cwd = seen_calls[0]
+    claude_cmd, claude_cwd = seen_calls[1]
+    assert codex_cwd == rt_dir
+    assert claude_cwd == rt_dir
+    assert "--skip-git-repo-check" in codex_cmd
+    assert "-s" in codex_cmd and "read-only" in codex_cmd
+    assert "--strict-mcp-config" in claude_cmd
+    assert "--mcp-config" in claude_cmd
+
+    # Non-zero claude exit with JSON stdout error surfaces the result detail
+    def fail_claude(cmd: list[str], *, cwd: Path, prompt: str, timeout: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout=json.dumps({"is_error": True, "result": "Not logged in"}), stderr="",
+        )
+
+    with pytest.raises(RuntimeError, match="Not logged in"):
+        roundtable.invoke_driver(
+            {"name": "claude", "driver": "claude"},
+            prompt="hi",
+            cwd=rt_dir,
+            session_id=None,
+            timeout=10,
+            runner=fail_claude,
+        )
+
+
 # ---------- collab.py 3-role workflow ----------
 
 def test_collab_three_role_lifecycle(tmp_path: Path):

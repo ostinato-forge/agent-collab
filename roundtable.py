@@ -189,17 +189,29 @@ def invoke_driver(
     model = agent.get("model", "")
 
     if driver == "claude":
-        cmd = ["claude", "-p", "--output-format", "json", "--tools", ""]
+        cmd = [
+            "claude", "-p", "--output-format", "json", "--tools", "",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+        ]
         if model:
             cmd.extend(["--model", model])
         if session_id:
             cmd.extend(["--resume", session_id])
         proc = runner(cmd, cwd=cwd, prompt=prompt, timeout=timeout)
-        if proc.returncode != 0:
-            raise RuntimeError(f"claude exited {proc.returncode}: {proc.stderr.strip()[:300]}")
         raw = proc.stdout.strip()
+        if proc.returncode != 0:
+            detail = proc.stderr.strip()
+            if not detail and raw:
+                try:
+                    parsed_err = json.loads(raw)
+                    detail = str(parsed_err.get("result") or parsed_err.get("error") or raw)
+                except ValueError:
+                    detail = raw
+            raise RuntimeError(f"claude exited {proc.returncode}: {detail[:500]}")
         try:
             parsed = json.loads(raw)
+            if parsed.get("is_error"):
+                raise RuntimeError(f"claude returned error: {str(parsed.get('result', raw))[:500]}")
             text = str(parsed.get("result", "")).strip() or raw
             new_sid = parsed.get("session_id") or session_id
             return text, new_sid if isinstance(new_sid, str) else session_id
@@ -207,13 +219,14 @@ def invoke_driver(
             return raw, session_id
 
     if driver == "codex":
-        cmd = ["codex", "exec"]
+        cmd = ["codex", "exec", "--skip-git-repo-check", "-s", "read-only"]
         if model:
             cmd.extend(["-m", model])
         cmd.append("-")
         proc = runner(cmd, cwd=cwd, prompt=prompt, timeout=timeout)
         if proc.returncode != 0:
-            raise RuntimeError(f"codex exited {proc.returncode}: {proc.stderr.strip()[:300]}")
+            detail = (proc.stderr.strip() or proc.stdout.strip())[:400]
+            raise RuntimeError(f"codex exited {proc.returncode}: {detail}")
         return proc.stdout.strip(), session_id
 
     if driver == "gemini":
@@ -321,6 +334,8 @@ def cmd_run(args: argparse.Namespace, *, runner: Callable[..., subprocess.Comple
     state = load_state(rt_dir)
     selected = {a.strip() for a in args.agents.split(",") if a.strip()} if args.agents else None
     cwd = Path(config.get("repo", rt_dir))
+    if not cwd.is_dir():
+        cwd = rt_dir
     results: list[dict[str, Any]] = []
 
     for agent in config["agents"]:
