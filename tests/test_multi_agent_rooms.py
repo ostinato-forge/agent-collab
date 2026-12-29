@@ -305,6 +305,11 @@ def test_filebridge_end_to_end(tmp_path: Path):
         inbox_lines = [json.loads(x) for x in (room_dir / "inbox.jsonl").read_text().splitlines() if x.strip()]
         assert len(inbox_lines) == 1
         assert inbox_lines[0]["id"] == in_id
+        # The bridge writes the inbox line first and the transcript entry after it.
+        for _ in range(40):
+            if "Give your take" in (room_dir / "transcript.md").read_text():
+                break
+            time.sleep(0.05)
         assert "Give your take" in (room_dir / "transcript.md").read_text()
 
         # Sandboxed offline CLI sends multiline room reply + explicit response
