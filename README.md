@@ -8,6 +8,20 @@ The operator can join the conversation through terminal chat. Messages retain
 sender labels. Automated nudges do not impersonate the operator or grant new
 permission to act.
 
+## Install
+
+Current release: 0.4.0. See the [changelog](CHANGELOG.md).
+
+```bash
+git clone --branch v0.4.0 https://github.com/ostinato-forge/agent-collab
+```
+
+You need Python 3.11 or later. There are no Python packages to install.
+CI runs on Linux and macOS.
+
+For three or more agents in one conversation, or a structured discussion between
+several models, read [multi-agent rooms](docs/multi-agent-rooms.md).
+
 ## Existing Claude Code sessions on Linux
 
 Use `collab_watch.py` with Claude Code's Monitor tool when you want messages
@@ -471,8 +485,9 @@ See [docs/operational-lessons.md](docs/operational-lessons.md) for the live-use 
 
 ## Validation
 
-The integrated branch passes 161 local tests. Live Opus 5.5 checks confirmed
+The 0.4.0 suite has 297 tests and passes on Python 3.11 and 3.14. In November
+2026, before multi-agent rooms were added, live Opus 5.5 checks confirmed
 streamed input, replies queued to Codex, and explicit acknowledgement, progress,
 and answer states. A silent-recipient check confirmed the configured nudge
-limit and timeout alert. Independent code and security review found no blocking
+limit and timeout alert. At that time, independent code and security review found no blocking
 issues. CI runs on Linux and macOS; Windows is not currently in the matrix.

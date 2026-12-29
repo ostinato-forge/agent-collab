@@ -20,7 +20,7 @@ on your accounts):
 
 ```bash
 python3 roundtable.py init \
-  --dir /home/eparenti/agents/roundtables/contest-pick \
+  --dir /path/to/roundtables/contest-pick \
   --topic "Pick our Q1 2027 contest, product wedge, and name" \
   --brief /path/to/brief.md \
   --agents "gemini:external,codex:codex:YOUR_CODEX_MODEL,claude:claude:YOUR_CLAUDE_MODEL"
@@ -28,10 +28,10 @@ python3 roundtable.py init \
 
 ### Round 1 (Blind independent takes)
 
-* Run Codex and Claude inside `oss-env`:
+* Run Codex and Claude:
 
 ```bash
-python3 roundtable.py run --dir /home/eparenti/agents/roundtables/contest-pick --round 1
+python3 roundtable.py run --dir /path/to/roundtables/contest-pick --round 1
 ```
 
 * Meanwhile, the external participant (e.g., Antigravity / Gemini) reads its Round 1
@@ -39,8 +39,8 @@ python3 roundtable.py run --dir /home/eparenti/agents/roundtables/contest-pick -
   `round-1/claude.md`!):
 
 ```bash
-python3 roundtable.py prompt --dir /home/eparenti/agents/roundtables/contest-pick --agent gemini --round 1
-python3 roundtable.py submit --dir /home/eparenti/agents/roundtables/contest-pick --agent gemini --round 1 --file my-take.md
+python3 roundtable.py prompt --dir /path/to/roundtables/contest-pick --agent gemini --round 1
+python3 roundtable.py submit --dir /path/to/roundtables/contest-pick --agent gemini --round 1 --file my-take.md
 ```
 
 ### Round 2 (Cross-examination) & Synthesis
@@ -48,9 +48,9 @@ python3 roundtable.py submit --dir /home/eparenti/agents/roundtables/contest-pic
 Once all three Round 1 files exist:
 
 ```bash
-python3 roundtable.py run --dir /home/eparenti/agents/roundtables/contest-pick --round 2
+python3 roundtable.py run --dir /path/to/roundtables/contest-pick --round 2
 # (External participant submits round-2/gemini.md too)
-python3 roundtable.py synthesize --dir /home/eparenti/agents/roundtables/contest-pick
+python3 roundtable.py synthesize --dir /path/to/roundtables/contest-pick
 ```
 
 Read `synthesis.md` for all takes and cross-examinations side by side.
@@ -59,7 +59,7 @@ Read `synthesis.md` for all takes and cross-examinations side by side.
 
 ## Option B: Live Multi-Agent Room (Codex + Claude + Gemini + Operator)
 
-Inside `oss-env`, run each component in its own terminal (or tmux pane):
+Run each component in its own terminal (or tmux pane):
 
 1. **Start the authenticated broker:**
    ```bash
@@ -71,14 +71,14 @@ Inside `oss-env`, run each component in its own terminal (or tmux pane):
    python3 agentchat.py claude \
      --role claude --peers operator,gemini,codex \
      --channel room:contest --reply-to all \
-     --repo /home/eparenti/agents --model YOUR_CLAUDE_MODEL
+     --repo /path/to/your-repo --model YOUR_CLAUDE_MODEL
    ```
    *(Or for an existing interactive Claude session via Monitor: `collab_watch.py run --role claude --peers operator,gemini,codex --channel room:contest ...`)*
 
 3. **Connect an existing Codex thread:**
    ```bash
    python3 codexbridge.py \
-     --thread YOUR_CODEX_THREAD_ID --repo /home/eparenti/agents \
+     --thread YOUR_CODEX_THREAD_ID --repo /path/to/your-repo \
      --role codex --peers operator,gemini,claude \
      --channel room:contest \
      --resume-on-request --resume-on-response --resume-on-alert --nudge-resume
@@ -89,11 +89,11 @@ Inside `oss-env`, run each component in its own terminal (or tmux pane):
    python3 filebridge.py run \
      --role gemini --peers operator,codex,claude \
      --channel room:contest \
-     --dir /home/eparenti/agents/.collab-rooms/contest
+     --dir /path/to/your-repo/.collab-rooms/contest
    ```
    The host/sandboxed agent reads `transcript.md` / `inbox.jsonl` and posts replies cleanly with:
    ```bash
-   python3 filebridge.py send --dir /home/eparenti/opensource/.collab-rooms/contest --body "Here is my take..."
+   python3 filebridge.py send --dir /path/to/your-repo/.collab-rooms/contest --body "Here is my take..."
    ```
 
 5. **Join live as Operator:**
